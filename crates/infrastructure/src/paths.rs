@@ -91,8 +91,6 @@ mod tests {
 
     #[test]
     fn finds_binary_outside_path() {
-        #[cfg(windows)]
-        const FALLBACK_DIRS: [&str; 0] = [];
         // A Finder launch has a minimal PATH: the fallback dirs must still be searched.
         assert_eq!(search_dirs(Some("")), FALLBACKS.map(PathBuf::from));
         let dir = temp_dir("finds_binary_outside_path");

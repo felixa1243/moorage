@@ -118,7 +118,6 @@ impl EngineRepository for LinuxEngines {
         let source = self.sources.iter().find(|s| s.name == name);
         let source =
             source.ok_or_else(|| DomainError::Command(format!("Unknown engine: {name:?}")))?;
-        let stop = action == VmAction::Stop;
         let output = self.systemctl(&action_args(source, action))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -128,11 +127,12 @@ impl EngineRepository for LinuxEngines {
                 None => format!("systemctl failed: {}", output.status),
             }));
         }
+        if action == VmAction::Stop {
+            return Ok(());
+        }
         // Said now, or the caller would wait in vain for Docker to answer.
         match UnixStream::connect(&source.socket) {
-            Err(e) if !stop && e.kind() == ErrorKind::PermissionDenied => {
-                Err(mapping::permission_denied())
-            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(mapping::permission_denied()),
             _ => Ok(()),
         }
     }
@@ -303,7 +303,12 @@ mod tests {
         let log = dir.join("log");
         let run = |script: &str, name: &str, action| engines(&dir, Some(script)).run(name, action);
         let record = format!("echo \"$*\" >> '{}'", log.display());
+        let listener = UnixListener::bind(dir.join("docker.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
         assert_eq!(run(&record, "system", VmAction::Stop), Ok(()));
+        // Connecting would start it again.
+        let accepted = listener.accept().map(drop).map_err(|e| e.kind());
+        assert_eq!(accepted, Err(ErrorKind::WouldBlock));
         assert_eq!(run(&record, "rootless", VmAction::Start), Ok(()));
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
