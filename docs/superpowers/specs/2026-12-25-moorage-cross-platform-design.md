@@ -18,7 +18,7 @@ Engines the app did not create (Docker Desktop, OrbStack) are connect-only.
 3. `npiperelay` — third-party install. Rejected.
 
 ## Constraints
-- No GitHub or CI. The user tests Linux and Windows on their own machines.
+- Releases are built by GitHub Actions on a `v*` tag (added by the user after approval). The user tests Linux and Windows on their own machines.
 - Built and checked from an x86_64 Mac: Linux in a container; Windows is compile-checked only and cannot be run here.
 - Unchanged: zero telemetry, no external network calls, destructive actions behind confirmation.
 

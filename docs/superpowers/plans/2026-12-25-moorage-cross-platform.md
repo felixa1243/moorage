@@ -14,7 +14,7 @@
 - `crates/domain`: no `gpui`, `bollard`, `tokio`. `services` never depends on `infrastructure`.
 - macOS behaviour must not regress: all existing tests keep passing.
 - Never start/stop the real Colima VM or change real containers, images, volumes. Never run a prune.
-- No GitHub, no pushes. Downloads allowed only for: Rust std targets and one Linux build image plus apt packages inside it.
+- GitHub is used only for tag releases (Task 5); nothing is pushed until the user confirms the repository. Downloads allowed only for: Rust std targets and one Linux build image plus apt packages inside it.
 - No Docker port on TCP, ever. External commands get argv arrays; never build a shell string from a name or path (the existing macOS terminal quoting stays).
 - Keep tests pure or with fake scripts, so they run on any OS where the code compiles.
 - Commit on branch `feat/moorage`.
@@ -92,3 +92,14 @@ pub fn platform() -> Platform;  pub struct Platform { pub engines: Arc<dyn Engin
 - README for Moorage: what it does, features, per-OS install, per-OS build from source (exact commands and packages from Tasks 2-3), Windows prerequisite (Docker Engine installed inside the WSL distro), what is untested, known limits, measured macOS numbers.
 - `./scripts/dmg.sh` builds `Moorage-0.1.0-universal.dmg`; remove old-name artifacts from `dist/`. Also copy source and the Linux `.deb` into `dist/` for the other machine: `dist/moorage-source.tar.gz` (`git archive`).
 - [ ] Verify DMG, commit.
+
+---
+
+### Task 5: Tag releases on GitHub
+
+**Files:** `.github/workflows/release.yml`.
+
+- Trigger: push of a tag `v*`. The tag must equal `v<workspace version>`, else fail.
+- Jobs: `linux` (ubuntu-22.04: apt build deps from Task 2, `cargo test --workspace`, `scripts/package-linux.sh`), `windows` (windows-latest: `cargo test --workspace`, `scripts/package-windows.ps1`, install Inno Setup if `iscc` is missing; the setup `.exe` is required), `macos` (macos-14: add both Apple targets, `cargo test --workspace`, `scripts/dmg.sh`).
+- `release` job (needs all three, `permissions: contents: write`, others read-only): `gh release create "$GITHUB_REF_NAME"` with the `.exe`, `.zip`, `.deb`, `.tar.gz`, `.dmg` and a `SHA256SUMS` file. No third-party actions: only `actions/*` and `gh`.
+- [ ] Verify: YAML parses; every referenced script and path exists. Commit.
