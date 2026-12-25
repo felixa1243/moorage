@@ -528,6 +528,18 @@ async fn repeated_background_error_toasts_once() {
 }
 
 #[tokio::test]
+async fn refresh_repeats_a_dismissed_docker_error() {
+    let (mut h, docker) = Harness::running();
+    *docker.ping.lock().unwrap() = Err(DomainError::Docker("not in the docker group".into()));
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    h.send(Command::DismissToast(state.toasts[0].id)).await;
+    h.until("dismissed", |s| s.toasts.is_empty()).await;
+    h.stays("quiet", |s| s.toasts.is_empty()).await;
+    h.send(Command::Refresh).await;
+    h.until("toast again", |s| !s.toasts.is_empty()).await;
+}
+
+#[tokio::test]
 async fn repeated_engine_list_error_toasts_once() {
     let (mut h, _) = Harness::new(Err(command_error("bad config")));
     let state = h.until("toast", |s| !s.toasts.is_empty()).await;

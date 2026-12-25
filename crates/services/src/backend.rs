@@ -261,6 +261,8 @@ impl Backend {
     fn command(&mut self, command: Command) {
         match command {
             Command::Refresh => {
+                // An error that still holds is shown again, though its toast was dismissed.
+                self.docker_error = None;
                 self.refresh_profiles();
                 self.refresh_containers();
             }

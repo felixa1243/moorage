@@ -250,8 +250,15 @@ fn is_permission_denied(error: &(dyn std::error::Error + 'static)) -> bool {
 
 pub fn map_error(error: Error) -> DomainError {
     #[cfg(target_os = "linux")]
-    if is_permission_denied(&error) {
-        return permission_denied();
+    {
+        // `IOError` is transparent: it hides the I/O error from `source`.
+        let cause: &dyn std::error::Error = match &error {
+            Error::IOError { err } => err,
+            other => other,
+        };
+        if is_permission_denied(cause) {
+            return permission_denied();
+        }
     }
     match error {
         Error::DockerResponseServerError {
@@ -287,6 +294,13 @@ mod tests {
 
     fn line(text: &[u8]) -> LogEntry {
         parse_log_chunk(LogSource::Stdout, text)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn denied_io_error_says_what_to_do() {
+        let err = std::io::ErrorKind::PermissionDenied.into();
+        assert_eq!(map_error(Error::IOError { err }), permission_denied());
     }
 
     #[test]

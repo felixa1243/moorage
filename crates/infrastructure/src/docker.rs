@@ -92,6 +92,7 @@ fn open(endpoint: &Endpoint) -> Result<(Docker, PathBuf, Tunnel)> {
     Ok((raw.map_err(map_error)?, pipe.into(), tunnel))
 }
 
+#[derive(Clone)]
 pub struct DockerClient {
     raw: Docker,
     negotiated: Arc<OnceCell<Docker>>,
@@ -100,21 +101,18 @@ pub struct DockerClient {
     tunnel: Tunnel,
 }
 
-/// The client at the daemon's API version, negotiated on first use.
-async fn negotiate<'a>(cell: &'a OnceCell<Docker>, raw: &Docker) -> Result<&'a Docker> {
-    cell.get_or_try_init(|| raw.clone().negotiate_version())
-        .await
-        .map_err(map_error)
-}
-
 impl DockerClient {
+    /// The client at the daemon's API version, negotiated on first use.
     async fn api(&self) -> Result<&Docker> {
         if let Some(guard) = self.guard.clone() {
             let socket = self.socket.clone();
             let check = tokio::task::spawn_blocking(move || guard(&socket)).await;
             check.map_err(|e| DomainError::Docker(e.to_string()))??;
         }
-        negotiate(&self.negotiated, &self.raw).await
+        self.negotiated
+            .get_or_try_init(|| self.raw.clone().negotiate_version())
+            .await
+            .map_err(map_error)
     }
 
     async fn containers(&self) -> Result<Vec<bollard::models::ContainerSummary>> {
@@ -215,9 +213,9 @@ impl DockerRepository for DockerClient {
             .timestamps(true)
             .tail(&tail.to_string())
             .build();
-        let (cell, raw, id) = (self.negotiated.clone(), self.raw.clone(), id.to_owned());
+        let (client, id) = (self.clone(), id.to_owned());
         let chunks = stream::once(async move {
-            match negotiate(&cell, &raw).await {
+            match client.api().await {
                 Ok(api) => api
                     .logs(&id, Some(options))
                     .map(|chunk| chunk.map_err(map_error))
@@ -463,7 +461,8 @@ mod tests {
             guard: Some(Arc::new(move |_| Err(error.clone()))),
         };
         let docker = connector.connect(&Endpoint::Unix(socket)).unwrap();
-        assert_eq!(docker.list_containers().await, Err(stopped));
+        assert_eq!(docker.list_containers().await, Err(stopped.clone()));
+        assert_eq!(docker.logs("0a1b", 1).next().await, Some(Err(stopped)));
         assert!(listener.accept().is_err());
     }
 
@@ -483,7 +482,7 @@ mod tests {
         };
         let log = client.logs("0a1b", 1);
         drop(client);
-        assert_eq!(Arc::strong_count(&tunnel), 2);
+        assert!(Arc::strong_count(&tunnel) > 1);
         drop(log);
         assert_eq!(Arc::strong_count(&tunnel), 1);
     }
