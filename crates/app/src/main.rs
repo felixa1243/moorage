@@ -28,10 +28,11 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([
-                KeyBinding::new("secondary-q", Quit, None),
-                KeyBinding::new("secondary-w", Quit, None),
-            ]);
+            // `KeyBinding::new` panics on `secondary-`: Cmd on macOS, Ctrl elsewhere.
+            let quit_keys = ["secondary-q", "secondary-w"].map(|keys| {
+                KeyBinding::load(keys, Box::new(Quit), None, false, None, cx).expect("valid keys")
+            });
+            cx.bind_keys(quit_keys);
             cx.set_menus([Menu::new("Moorage").items([MenuItem::action("Quit Moorage", Quit)])]);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
