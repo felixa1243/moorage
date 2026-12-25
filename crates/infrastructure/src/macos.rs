@@ -1,6 +1,7 @@
 pub mod colima_cli;
 pub mod terminal;
 
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -41,9 +42,14 @@ impl EngineRepository for MacEngines {
             controllable: false,
         });
         let mut external = Vec::from(external);
-        external.retain(|e| matches!(&e.endpoint, Endpoint::Unix(socket) if socket.exists()));
+        // A quit app can leave its socket file behind.
+        external.retain(|e| matches!(&e.endpoint, Endpoint::Unix(socket) if UnixStream::connect(socket).is_ok()));
         let mut engines = match self.colima.list_engines() {
             Err(DomainError::EngineNotFound) if !external.is_empty() => Vec::new(),
+            // Listed so it can be selected and started, which creates it.
+            Ok(profiles) if profiles.is_empty() && !external.is_empty() => {
+                vec![self.colima.new_default()]
+            }
             listed => listed?,
         };
         // Names are unique: a Colima profile may be called `orbstack` too.
@@ -59,12 +65,15 @@ impl EngineRepository for MacEngines {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+
     use super::*;
     use crate::testing::{temp_dir, write_file};
 
     #[test]
     fn lists_running_external_engines() {
-        let home = temp_dir("lists_running_external_engines");
+        // A short name: a socket path has at most 104 bytes.
+        let home = temp_dir("external");
         let engines = MacEngines {
             colima: ColimaCli::new(None, home.join(".colima"), vec![home.clone()]),
             user_home: home.clone(),
@@ -79,18 +88,39 @@ mod tests {
         };
         let desktop = external("docker-desktop", ".docker/run/docker.sock");
         let orbstack = external("orbstack", ".orbstack/run/docker.sock");
-        for engine in [&desktop, &orbstack] {
+        let listen = |engine: &Engine| {
             let Endpoint::Unix(socket) = &engine.endpoint else {
                 panic!("{engine:?}")
             };
             std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-            write_file(socket, "", 0o600);
-        }
-        let expected = vec![desktop.clone(), orbstack];
+            UnixListener::bind(socket).unwrap()
+        };
+        let _desktop = listen(&desktop);
+        let quit = listen(&orbstack);
+        let expected = vec![desktop.clone(), orbstack.clone()];
         assert_eq!(engines.list_engines(), Ok(expected));
 
-        // Colima comes first, and its profile wins a shared name.
+        // The app quit and left its socket file behind.
+        drop(quit);
+        assert_eq!(engines.list_engines(), Ok(vec![desktop.clone()]));
+
+        // Without a profile, the first one can still be created.
         let colima = home.join("colima");
+        write_file(&colima, "#!/bin/sh\n", 0o755);
+        let default = Engine {
+            name: "default".into(),
+            status: VmStatus::Stopped,
+            endpoint: Endpoint::Unix(home.join(".colima/default/docker.sock")),
+            controllable: true,
+        };
+        assert_eq!(engines.list_engines(), Ok(vec![default, desktop]));
+
+        // Colima comes first, and its profile wins a shared name.
+        let Endpoint::Unix(socket) = &orbstack.endpoint else {
+            panic!("{orbstack:?}")
+        };
+        std::fs::remove_file(socket).unwrap();
+        let _orbstack = listen(&orbstack);
         let script = r#"#!/bin/sh
 echo '{"name":"default","status":"Stopped"}'
 echo '{"name":"orbstack","status":"Stopped"}'"#;

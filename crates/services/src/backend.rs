@@ -629,6 +629,10 @@ impl Backend {
                     let best = default.or(running).or(profiles.first());
                     let name = best.map(|p| p.name.clone());
                     self.select(name.unwrap_or_else(|| "default".into()));
+                } else if endpoint(&profiles, selected) != endpoint(&self.state.profiles, selected)
+                {
+                    // Another engine under the same name.
+                    self.select(selected.clone());
                 }
                 self.state.profiles = profiles;
                 self.sync_vm();
@@ -738,6 +742,11 @@ impl Backend {
             });
         }
     }
+}
+
+fn endpoint<'a>(engines: &'a [Engine], name: &str) -> Option<&'a Endpoint> {
+    let engine = engines.iter().find(|e| e.name == name);
+    engine.map(|e| &e.endpoint)
 }
 
 /// A frozen socket accepts the request and never answers.

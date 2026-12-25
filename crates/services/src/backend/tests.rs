@@ -162,6 +162,24 @@ async fn selects_running_engine_without_default() {
 }
 
 #[tokio::test]
+async fn moved_engine_is_reconnected() {
+    let (mut h, old) = Harness::running();
+    h.until_containers(&["a", "b"]).await;
+    let new = MockDocker::new(&["c"]);
+    h.connector.add("moved", &new);
+    *h.engines.profiles.lock().unwrap() = Ok(vec![Engine {
+        endpoint: Endpoint::Unix("moved".into()),
+        ..profile("default", VmStatus::Running)
+    }]);
+    h.send(Command::Refresh).await;
+    h.until_containers(&["c"]).await;
+    h.send(prune("default", PruneKind::Images)).await;
+    h.until("pruned", |s| !s.toasts.is_empty()).await;
+    assert!(old.prunes.lock().unwrap().is_empty());
+    assert_eq!(*new.prunes.lock().unwrap(), [PruneKind::Images]);
+}
+
+#[tokio::test]
 async fn connect_only_engine_ignores_vm_commands() {
     let external = Engine {
         controllable: false,

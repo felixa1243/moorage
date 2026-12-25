@@ -34,6 +34,16 @@ impl ColimaCli {
         Self { binary, home, dirs }
     }
 
+    /// The `default` profile before its first start.
+    pub fn new_default(&self) -> Engine {
+        Engine {
+            name: "default".into(),
+            status: VmStatus::Stopped,
+            endpoint: Endpoint::Unix(paths::socket_path(&self.home, "default")),
+            controllable: true,
+        }
+    }
+
     fn command(&self, args: &[&str]) -> Result<Command> {
         // Looked up per call, so colima installed after launch is found without a restart.
         let binary = self
