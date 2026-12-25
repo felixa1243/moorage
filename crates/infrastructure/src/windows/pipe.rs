@@ -1,8 +1,9 @@
-use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+use std::{io, mem};
 
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
@@ -10,6 +11,12 @@ use tokio::net::windows::named_pipe::{
 use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::w;
 
 use super::{bridge::bridge, host, wsl};
 
@@ -44,11 +51,8 @@ impl PipeServer {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!(r"\\.\pipe\moorage-{}-{number}", std::process::id());
-        // Remote clients are rejected by default. As the first instance, it cannot join a pipe
-        // that another program made under this name.
-        let first = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&name)?;
+        // As the first instance, it cannot join a pipe that another program made under this name.
+        let first = create(&name, true)?;
         let task = tokio::spawn(accept(name.clone(), first, serve));
         Ok(Self { name, task })
     }
@@ -58,6 +62,41 @@ impl Drop for PipeServer {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Creates an instance of the pipe that only its owner can open. By default everyone on this
+/// computer could, which starts a `wsl.exe` each time. Remote clients are rejected anyway.
+fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+    // All rights, among them the one to create more instances, for the owner alone. That is the
+    // user, or the administrators if Moorage runs elevated; its own token holds either.
+    let sddl = w!("D:P(A;;GA;;;OW)");
+    let mut descriptor = null_mut();
+    // SAFETY: `sddl` ends with a NUL, and `descriptor` is valid for writing.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `attributes` and its descriptor are valid during the call.
+    let server = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .create_with_security_attributes_raw(name, (&raw mut attributes).cast())
+    };
+    // SAFETY: allocated by the conversion, and not used after this.
+    unsafe { LocalFree(descriptor) };
+    server
 }
 
 async fn accept<F: Future<Output = ()> + Send + 'static>(
@@ -74,12 +113,12 @@ async fn accept<F: Future<Output = ()> + Send + 'static>(
         };
         // Before the client is served: without a free instance the next one finds no pipe.
         let next = loop {
-            match ServerOptions::new().create(&name) {
+            match create(&name, false) {
                 Ok(next) => break next,
                 Err(_) => sleep(RETRY).await,
             }
         };
-        let client = std::mem::replace(&mut server, next);
+        let client = mem::replace(&mut server, next);
         // An error means that the client has left already.
         if connected.is_ok() {
             clients.spawn(serve(client));
@@ -123,11 +162,76 @@ pub async fn connect(name: &Path) -> io::Result<NamedPipeClient> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, split};
 
     use super::*;
 
     const SOON: Duration = Duration::from_secs(20);
+
+    /// The access list of the pipe, as SDDL.
+    fn dacl(pipe: &NamedPipeServer) -> String {
+        let mut descriptor = null_mut();
+        let mut text = null_mut();
+        // SAFETY: the handle is open, the outputs are valid, and each is freed once after use.
+        unsafe {
+            let error = GetSecurityInfo(
+                pipe.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            );
+            assert_eq!(error, 0);
+            let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                null_mut(),
+            );
+            assert_ne!(converted, 0, "{}", io::Error::last_os_error());
+            let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            LocalFree(descriptor);
+            sddl
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_may_open_any_instance() {
+        let name = format!(r"\\.\pipe\moorage-test-{}", std::process::id());
+        let first = create(&name, true).unwrap();
+        let later = create(&name, false).unwrap();
+        for pipe in [&first, &later] {
+            let sddl = dacl(pipe);
+            // One entry; the flags and the spelling of the rights are up to Windows.
+            assert_eq!(sddl.matches('(').count(), 1, "{sddl}");
+            assert!(sddl.contains("(A;;"), "{sddl}");
+            assert!(sddl.ends_with(";;;OW)"), "{sddl}");
+        }
+        let _clients = [
+            connect(Path::new(&name)).await.unwrap(),
+            connect(Path::new(&name)).await.unwrap(),
+        ];
+        for pipe in [&first, &later] {
+            timeout(SOON, pipe.connect())
+                .await
+                .expect("connected")
+                .unwrap();
+        }
+        assert!(create(&name, true).is_err());
+    }
 
     #[tokio::test]
     async fn serves_many_clients_and_ends_them_when_dropped() {

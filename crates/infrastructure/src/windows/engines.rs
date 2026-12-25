@@ -25,8 +25,9 @@ impl<H: Host> WindowsEngines<H> {
             return Ok(Vec::new());
         }
         let (ok, text) = self.host.wsl(&wsl::LIST)?;
-        // Having no distro is a failure too, but one without a code such as `Wsl/Service/...`.
-        if !ok && text.contains("Wsl/") {
+        // Having no distro is a failure too. Real ones have a code such as `Wsl/Service/...`.
+        let empty = text.contains("WSL_E_DEFAULT_DISTRO_NOT_FOUND");
+        if !ok && !empty && text.contains("Wsl/") {
             return Err(DomainError::Command(one_line(&text)));
         }
         Ok(wsl::parse_list(&text))
@@ -186,8 +187,13 @@ mod tests {
 
     #[test]
     fn a_failed_listing_is_told_from_an_empty_one() {
-        let empty = engines((false, "no installed distributions"), (true, ""));
-        assert_eq!(empty.list_engines(), Err(DomainError::EngineNotFound));
+        for text in [
+            "no installed distributions",
+            "No distribution.\r\nError code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND",
+        ] {
+            let empty = engines((false, text), (true, ""));
+            assert_eq!(empty.list_engines(), Err(DomainError::EngineNotFound));
+        }
         let text = "Access is denied.\r\nError code: Wsl/Service/E_ACCESSDENIED";
         let mut failed = engines((false, text), (true, ""));
         let error = "Access is denied. Error code: Wsl/Service/E_ACCESSDENIED";

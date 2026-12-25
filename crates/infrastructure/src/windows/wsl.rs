@@ -13,8 +13,13 @@ pub const LIST: [&str; 2] = ["-l", "-v"];
 const KEEP_ALIVE: &str = "n=0; while [ $n -lt 6 ]; do sleep 5; \
      if pidof dockerd >/dev/null; then n=0; else n=$((n+1)); fi; done";
 
+/// Docker Engine of the distro itself. Without it, `docker` follows the context or `DOCKER_HOST`
+/// of the user, which may lead to another computer.
+const HOST: &str = "unix:///var/run/docker.sock";
+
 /// Without `pidof`, systemd's docker.socket would start a stopped `dockerd` again.
-const DIAL: &str = "pidof dockerd >/dev/null && exec docker system dial-stdio";
+const DIAL: &str = "pidof dockerd >/dev/null && \
+     exec docker -H unix:///var/run/docker.sock system dial-stdio";
 
 #[derive(Debug, PartialEq)]
 pub struct Distro {
@@ -88,7 +93,7 @@ pub fn shell_args(endpoint: &Endpoint, container_id: &str) -> Result<Vec<String>
     check_container_id(container_id)?;
     let host;
     let engine: &[&str] = match endpoint {
-        Endpoint::Wsl(distro) => &["-d", distro, "--exec", "docker"],
+        Endpoint::Wsl(distro) => &["-d", distro, "--exec", "docker", "-H", HOST],
         Endpoint::Pipe(name) => {
             host = format!("npipe://{}", name.replace('\\', "/"));
             &["-H", &host]
@@ -153,7 +158,9 @@ mod tests {
         let exec = format!("exec|-it|0a1b|/bin/sh|-c|{SHELL}");
         assert_eq!(
             args(Endpoint::Wsl("My Distro".into()), "0a1b"),
-            Ok(format!("-d|My Distro|--exec|docker|{exec}"))
+            Ok(format!(
+                "-d|My Distro|--exec|docker|-H|unix:///var/run/docker.sock|{exec}"
+            ))
         );
         let desktop = || Endpoint::Pipe(crate::windows::DESKTOP_PIPE.into());
         assert_eq!(
@@ -162,6 +169,11 @@ mod tests {
         );
         assert!(args(desktop(), "--privileged").is_err());
         assert!(args(Endpoint::Unix("/s".into()), "0a1b").is_err());
+    }
+
+    #[test]
+    fn dials_the_engine_of_the_distro() {
+        assert!(DIAL.ends_with(&format!(" docker -H {HOST} system dial-stdio")));
     }
 
     #[test]

@@ -15,10 +15,14 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// WSL's own list of the user's distros.
 const DISTROS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
 
+fn system_root() -> PathBuf {
+    let root = std::env::var_os("SystemRoot");
+    root.unwrap_or_else(|| r"C:\Windows".into()).into()
+}
+
 /// The full path, so that no other `wsl.exe` is found first.
 pub fn wsl_exe() -> PathBuf {
-    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(windows).join(r"System32\wsl.exe")
+    system_root().join(r"System32\wsl.exe")
 }
 
 /// `wsl.exe` without a window and with its output in UTF-8.
@@ -26,6 +30,8 @@ pub fn hidden_wsl(args: &[&str]) -> Command {
     let mut command = Command::new(wsl_exe());
     command
         .args(args)
+        // The keep-alive outlives Moorage and would lock the folder it was started in.
+        .current_dir(system_root())
         .env("WSL_UTF8", "1")
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
