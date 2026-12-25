@@ -23,7 +23,8 @@ use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
 
 use crate::mapping::{
-    LineBuffer, map_error, map_ports, parse_legacy_df, parse_log_lines, volume_sizes,
+    LineBuffer, map_error, map_ports, parse_legacy_df, parse_log_lines, unpublished_port,
+    volume_sizes,
 };
 
 /// Seconds to wait for response headers; prunes of large disks are slow.
@@ -138,7 +139,16 @@ impl DockerRepository for DockerClient {
                 api.remove_container(id, Some(options)).await
             }
         }
-        .map_err(map_error)
+        .map_err(map_error)?;
+        if matches!(action, ContainerAction::Start | ContainerAction::Restart)
+            && let Ok(inspect) = api.inspect_container(id, None).await
+            && let Some(port) = unpublished_port(&inspect)
+        {
+            return Err(DomainError::Docker(format!(
+                "Started without its published port {port}. Recreate the container to get it back."
+            )));
+        }
+        Ok(())
     }
 
     fn logs(&self, id: &str, tail: usize) -> LogStream {

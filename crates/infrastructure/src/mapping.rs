@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use bollard::errors::Error;
-use bollard::models::PortSummary;
+use bollard::models::{ContainerInspectResponse, PortSummary};
 use domain::{DiskUsage, DomainError, LogEntry, LogSource, PortMapping, Result};
 
 const MAX_LINE_CHARS: usize = 10_000;
@@ -199,6 +199,30 @@ pub fn parse_port_conflict(msg: &str) -> Option<u16> {
             .next()?
             .parse()
             .ok()
+    })
+}
+
+/// The first host port a running container was configured to publish, if it published nothing.
+/// Docker does this silently when starting again after a port clash.
+pub fn unpublished_port(inspect: &ContainerInspectResponse) -> Option<u16> {
+    let host = inspect.host_config.as_ref()?;
+    let mode = host.network_mode.as_deref().unwrap_or_default();
+    if inspect.state.as_ref()?.running != Some(true)
+        || mode == "host"
+        || mode == "none"
+        || mode.starts_with("container:")
+    {
+        return None;
+    }
+    let actual = inspect.network_settings.as_ref()?.ports.as_ref();
+    if actual.is_some_and(|ports| ports.values().flatten().any(|b| !b.is_empty())) {
+        return None;
+    }
+    let mut bindings = host.port_bindings.iter().flat_map(|ports| ports.values());
+    bindings.find_map(|b| {
+        b.as_ref()?
+            .iter()
+            .find_map(|b| b.host_port.as_ref()?.parse().ok())
     })
 }
 
@@ -423,5 +447,29 @@ mod tests {
         // Not a df answer: an error, never a silent zero.
         assert!(parse_legacy_df(b"{}").is_err());
         assert!(parse_legacy_df(b"<html>").is_err());
+    }
+
+    #[test]
+    fn finds_a_configured_port_that_was_not_published() {
+        let inspect = |mode: &str, running: bool, actual: &str| -> ContainerInspectResponse {
+            serde_json::from_str(&format!(
+                r#"{{"State":{{"Running":{running}}},"NetworkSettings":{{"Ports":{actual}}},
+                "HostConfig":{{"NetworkMode":"{mode}",
+                "PortBindings":{{"80/tcp":[{{"HostIp":"","HostPort":"18090"}}]}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let published = r#"{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"18090"}]}"#;
+        assert_eq!(
+            unpublished_port(&inspect("bridge", true, "{}")),
+            Some(18090)
+        );
+        assert_eq!(
+            unpublished_port(&inspect("bridge", true, r#"{"80/tcp":null}"#)),
+            Some(18090)
+        );
+        assert_eq!(unpublished_port(&inspect("bridge", true, published)), None);
+        assert_eq!(unpublished_port(&inspect("bridge", false, "{}")), None);
+        assert_eq!(unpublished_port(&inspect("host", true, "{}")), None);
     }
 }

@@ -65,6 +65,8 @@ The universal binary holds both architectures; a Mac runs one of them. The DMG i
 
 ## Known limits
 
+- After a port clash, Docker (seen on 29.5.2) can start the same container later with no published port and no error. The app shows a message; recreate the container to get the port back.
+
 - `COLIMA_HOME` or `XDG_CONFIG_HOME` set only in a shell profile is not seen when the app is opened from Finder.
   Workaround: `launchctl setenv COLIMA_HOME /your/path` (or `XDG_CONFIG_HOME`), then reopen the app.
 - A host port held by a macOS process may not be reported as a conflict, and the `localhost` link would then open
