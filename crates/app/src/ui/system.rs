@@ -49,7 +49,7 @@ impl RootView {
             Some(usage) => format!("{} on disk", format_bytes(usage.total())),
             None => "Disk usage unknown".into(),
         };
-        let busy = state.system_loading || state.pruning.is_some();
+        let busy = state.system_loading || state.pruning.contains_key(&state.selected);
         let header = h_flex()
             .flex_none()
             .p_4()
@@ -113,11 +113,12 @@ impl RootView {
             PruneKind::Images => "Prune Images…",
             PruneKind::Volumes => "Prune Volumes…",
         };
+        let pruning = self.state.pruning.get(&self.state.selected);
         Button::new(label)
             .label(label)
             .small()
-            .loading(self.state.pruning == Some(kind))
-            .disabled(self.state.pruning.is_some())
+            .loading(pruning == Some(&kind))
+            .disabled(pruning.is_some())
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() == 1 {
                     let profile = this.state.selected.clone();
@@ -127,7 +128,8 @@ impl RootView {
     }
 }
 
-/// The only place that sends `Command::Prune`.
+/// The only place that sends `Command::Prune`. The profile can vanish under the dialog, which selects
+/// another one: the backend then refuses.
 fn confirm_prune(
     kind: PruneKind,
     profile: String,
@@ -137,8 +139,8 @@ fn confirm_prune(
     let (title, description) = match kind {
         PruneKind::Containers => (
             "Delete all stopped containers?",
-            "Every stopped container is deleted, with the files written inside it. \
-             This cannot be undone.",
+            "Every container that is not running or paused is deleted, including ones never \
+             started, with the files written inside it. This cannot be undone.",
         ),
         PruneKind::Images => (
             "Delete all dangling images?",
@@ -162,10 +164,9 @@ fn confirm_prune(
             .ok_text("Delete")
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, _, cx| {
-                let view = view.read(cx);
-                // The profile can vanish under the dialog, which selects another one.
-                if view.state.selected == profile && !sent.replace(true) {
-                    view.backend.send(Command::Prune(kind));
+                if !sent.replace(true) {
+                    let profile = profile.clone();
+                    view.read(cx).backend.send(Command::Prune { profile, kind });
                 }
                 true
             })

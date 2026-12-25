@@ -99,6 +99,8 @@ fn launch(terminal: Terminal, command: &str) -> (&'static str, Vec<&str>) {
     match terminal {
         Terminal::TerminalApp => osascript(TERMINAL_APP_SCRIPT),
         Terminal::ITerm2 => osascript(ITERM2_SCRIPT),
+        // shortcut: needs Ghostty 1.2+, as 1.1 joins the words after `-e` and so breaks the
+        // quoting; pass one joined string if 1.1 must work.
         Terminal::Ghostty => (
             "/usr/bin/open",
             vec!["-na", "Ghostty", "--args", "-e", "/bin/sh", "-c", command],

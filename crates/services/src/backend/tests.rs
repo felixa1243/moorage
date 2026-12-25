@@ -723,7 +723,7 @@ async fn inspect_shows_and_hides_the_detail() {
     h.until("not found", |s| s.toasts.len() == 1).await;
 }
 
-/// `web` runs, `job` has exited and `db` is paused in project `shop`; `solo` runs outside of it.
+/// `web` runs, `job` and the one-off `migrate` have exited and `db` is paused in project `shop`; `solo` runs outside of it.
 fn shop() -> Vec<ContainerSummary> {
     let member = |id, status| ContainerSummary {
         status,
@@ -733,6 +733,10 @@ fn shop() -> Vec<ContainerSummary> {
     vec![
         member("db", ContainerStatus::Paused),
         member("job", ContainerStatus::Exited),
+        ContainerSummary {
+            compose_oneoff: true,
+            ..member("migrate", ContainerStatus::Exited)
+        },
         container("solo"),
         member("web", ContainerStatus::Running),
     ]
@@ -741,7 +745,8 @@ fn shop() -> Vec<ContainerSummary> {
 async fn project(start: bool) -> (Harness, Arc<MockDocker>) {
     let (mut h, docker) = Harness::running();
     *docker.containers.lock().unwrap() = Ok(shop());
-    h.until_containers(&["db", "job", "solo", "web"]).await;
+    h.until_containers(&["db", "job", "migrate", "solo", "web"])
+        .await;
     let name = "shop".into();
     h.send(Command::Project { name, start }).await;
     (h, docker)
@@ -777,7 +782,8 @@ async fn project_action_skips_busy_containers() {
     let (mut h, docker) = Harness::running();
     *docker.containers.lock().unwrap() = Ok(shop());
     *docker.action_delay.lock().unwrap() = SLOW;
-    h.until_containers(&["db", "job", "solo", "web"]).await;
+    h.until_containers(&["db", "job", "migrate", "solo", "web"])
+        .await;
     let (id, action) = ("web".into(), ContainerAction::Restart);
     h.send(Command::Container { id, action }).await;
     for _ in 0..2 {
@@ -883,9 +889,9 @@ async fn prune_refreshes_system() {
     h.send(Command::LoadSystem).await;
     h.until("loaded", |s| volumes(s) == ["data", "old"]).await;
     // The second one stands for a double click.
-    h.send(Command::Prune(PruneKind::Volumes)).await;
-    h.send(Command::Prune(PruneKind::Volumes)).await;
-    h.until("pruning", |s| s.pruning == Some(PruneKind::Volumes))
+    h.send(prune("default", PruneKind::Volumes)).await;
+    h.send(prune("default", PruneKind::Volumes)).await;
+    h.until("pruning", |s| s.pruning.contains_key("default"))
         .await;
     *docker.volumes.lock().unwrap() = Ok(vec![volume("data")]);
     *docker.usage.lock().unwrap() = Ok(DiskUsage {
@@ -896,11 +902,11 @@ async fn prune_refreshes_system() {
     let state = h.until("refreshed", |s| volumes(s) == ["data"]).await;
     let usage = state.system.as_ref().unwrap().usage.as_ref();
     assert_eq!(usage.map(DiskUsage::total), Some(6));
-    assert_eq!(state.pruning, None);
+    assert!(state.pruning.is_empty());
     assert_eq!(state.toasts.len(), 1);
     assert!(!state.toasts[0].is_error);
     let message = &state.toasts[0].message;
-    assert_eq!(message, "Unused volumes pruned, 1.5 MB reclaimed.");
+    assert_eq!(message, "default: unused volumes pruned, 1.5 MB reclaimed.");
     assert_eq!(*docker.prunes.lock().unwrap(), [PruneKind::Volumes]);
 }
 
@@ -909,10 +915,10 @@ async fn failed_prune_becomes_toast() {
     let (mut h, docker) = Harness::running();
     *docker.prune_result.lock().unwrap() = Err(command_error("prune is already running"));
     h.until_containers(&["a", "b"]).await;
-    h.send(Command::Prune(PruneKind::Images)).await;
+    h.send(prune("default", PruneKind::Images)).await;
     let state = h.until("toast", |s| !s.toasts.is_empty()).await;
     assert!(state.toasts[0].is_error);
-    assert_eq!(state.pruning, None);
+    assert!(state.pruning.is_empty());
 }
 
 #[tokio::test]
@@ -945,4 +951,94 @@ async fn saved_terminal_is_loaded() {
     let loaded = handle.state.wait_for(|s| s.terminal == Terminal::Ghostty);
     let result = tokio::time::timeout(Duration::from_secs(20), loaded).await;
     assert!(result.is_ok_and(|r| r.is_ok()));
+}
+
+fn prune(profile: &str, kind: PruneKind) -> Command {
+    let profile = profile.into();
+    Command::Prune { profile, kind }
+}
+
+#[tokio::test]
+async fn project_failures_name_the_container() {
+    let (mut h, docker) = Harness::running();
+    *docker.containers.lock().unwrap() = Ok(shop());
+    *docker.action_result.lock().unwrap() = Err(DomainError::PortConflict { port: 8080 });
+    h.until_containers(&["db", "job", "migrate", "solo", "web"])
+        .await;
+    let (name, start) = ("shop".into(), true);
+    h.send(Command::Project { name, start }).await;
+    let state = h.until("toasts", |s| s.toasts.len() == 2).await;
+    let mut messages: Vec<_> = state.toasts.iter().map(|t| t.message.as_str()).collect();
+    messages.sort();
+    let expected = [
+        "db: Host port 8080 is already in use.",
+        "job: Host port 8080 is already in use.",
+    ];
+    assert_eq!(messages, expected);
+}
+
+/// `default` is selected and connected; `work` runs too.
+async fn two_profiles() -> (Harness, Arc<MockDocker>, Arc<MockDocker>) {
+    let (mut h, docker) = Harness::new(Ok(vec![
+        profile("default", VmStatus::Running),
+        profile("work", VmStatus::Running),
+    ]));
+    let work = MockDocker::new(&["w"]);
+    h.connector.add("work", &work);
+    h.until_containers(&["a", "b"]).await;
+    (h, docker, work)
+}
+
+#[tokio::test]
+async fn prune_for_another_profile_deletes_nothing() {
+    let (mut h, docker, work) = two_profiles().await;
+    h.send(Command::SelectProfile("work".into())).await;
+    h.until_containers(&["w"]).await;
+    // Confirmed for `default` just before `work` was selected.
+    h.send(prune("default", PruneKind::Volumes)).await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert!(state.toasts[0].is_error);
+    let message = &state.toasts[0].message;
+    assert!(message.starts_with("Nothing was deleted: "), "{message}");
+    assert!(state.pruning.is_empty());
+    assert!(docker.prunes.lock().unwrap().is_empty());
+    assert!(work.prunes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn prune_without_docker_says_nothing_was_deleted() {
+    let (mut h, docker) = Harness::stopped();
+    h.until("profiles", |s| !s.profiles.is_empty()).await;
+    h.send(prune("default", PruneKind::Volumes)).await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    let message = &state.toasts[0].message;
+    assert!(message.starts_with("Nothing was deleted: "), "{message}");
+    assert!(docker.prunes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn prune_of_previous_profile_leaves_the_selected_one_alone() {
+    let (mut h, docker, work) = two_profiles().await;
+    *docker.prune_delay.lock().unwrap() = SLOW * 2;
+    *work.prune_delay.lock().unwrap() = SLOW * 5;
+    h.send(prune("default", PruneKind::Images)).await;
+    h.until("pruning", |s| s.pruning.contains_key("default"))
+        .await;
+    h.send(Command::SelectProfile("work".into())).await;
+    h.until_containers(&["w"]).await;
+    h.send(prune("work", PruneKind::Volumes)).await;
+    h.until("both", |s| s.pruning.len() == 2).await;
+    let state = h.until("default is done", |s| s.pruning.len() == 1).await;
+    assert!(state.pruning.contains_key("work"));
+    let message = &state.toasts[0].message;
+    assert_eq!(message, "default: dangling images pruned, 0 B reclaimed.");
+    assert!(!state.system_loading);
+    h.until("work is done", |s| {
+        s.pruning.is_empty() && s.system.is_some()
+    })
+    .await;
+    assert_eq!(*docker.prunes.lock().unwrap(), [PruneKind::Images]);
+    assert_eq!(*work.prunes.lock().unwrap(), [PruneKind::Volumes]);
+    assert_eq!(*work.volume_lists.lock().unwrap(), 1);
+    assert_eq!(*docker.volume_lists.lock().unwrap(), 0);
 }

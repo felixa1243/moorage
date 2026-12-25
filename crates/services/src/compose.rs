@@ -57,9 +57,11 @@ pub fn rows(
 }
 
 /// What starting or stopping a whole project does to one container; `None` if nothing.
-pub fn project_action(status: &ContainerStatus, start: bool) -> Option<ContainerAction> {
+pub fn project_action(container: &ContainerSummary, start: bool) -> Option<ContainerAction> {
     use ContainerStatus::*;
-    match (status, start) {
+    match (&container.status, start) {
+        // Starting it would run its command, such as a migration, once more.
+        _ if start && container.compose_oneoff => None,
         (Created | Exited, true) => Some(ContainerAction::Start),
         (Paused, true) => Some(ContainerAction::Unpause),
         (Running | Paused | Restarting, false) => Some(ContainerAction::Stop),
@@ -131,5 +133,19 @@ mod tests {
             Row::Container(2),
         ];
         assert_eq!(rows(&containers(), &[0, 2], &BTreeSet::new()), expected);
+    }
+
+    #[test]
+    fn one_off_containers_are_stopped_but_not_started() {
+        let one_off = |status| ContainerSummary {
+            compose_oneoff: true,
+            status,
+            ..container("migrate")
+        };
+        for status in [ContainerStatus::Exited, ContainerStatus::Paused] {
+            assert_eq!(project_action(&one_off(status), true), None);
+        }
+        let stop = project_action(&one_off(ContainerStatus::Running), false);
+        assert_eq!(stop, Some(ContainerAction::Stop));
     }
 }

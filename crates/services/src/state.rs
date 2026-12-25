@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::LogView;
@@ -43,8 +43,8 @@ pub struct AppState {
     /// Loaded on demand; stays while it is loaded again.
     pub system: Option<Arc<SystemSnapshot>>,
     pub system_loading: bool,
-    /// The prune in progress. Others are ignored until it ends.
-    pub pruning: Option<PruneKind>,
+    /// The prune in progress, by profile. Others of that profile are ignored until it ends.
+    pub pruning: BTreeMap<String, PruneKind>,
     pub terminals: Vec<Terminal>,
     pub terminal: Terminal,
 }
@@ -64,7 +64,7 @@ impl Default for AppState {
             toasts: Vec::new(),
             system: None,
             system_loading: false,
-            pruning: None,
+            pruning: BTreeMap::new(),
             terminals: Vec::new(),
             terminal: Terminal::TerminalApp,
         }

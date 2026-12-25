@@ -92,9 +92,8 @@ impl RootView {
         };
         let busy = members().any(|c| self.state.busy.contains(&c.id));
         let button = |label: &'static str, icon, start, cx: &mut Context<Self>| {
-            let idle = !members().any(|c| {
-                !self.state.busy.contains(&c.id) && project_action(&c.status, start).is_some()
-            });
+            let idle = !members()
+                .any(|c| !self.state.busy.contains(&c.id) && project_action(c, start).is_some());
             let project = name.to_string();
             Button::new(label)
                 .label(label)

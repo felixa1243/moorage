@@ -18,6 +18,7 @@ pub fn container(id: &str) -> ContainerSummary {
         ports: Vec::new(),
         created: 0,
         compose_project: None,
+        compose_oneoff: false,
     }
 }
 

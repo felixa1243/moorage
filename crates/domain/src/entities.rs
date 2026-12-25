@@ -32,6 +32,8 @@ pub struct ContainerSummary {
     /// Unix seconds.
     pub created: i64,
     pub compose_project: Option<String>,
+    /// Made by `docker compose run`, not a service of the project.
+    pub compose_oneoff: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

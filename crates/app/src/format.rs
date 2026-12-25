@@ -59,6 +59,7 @@ mod tests {
             ports: Vec::new(),
             created: 0,
             compose_project: None,
+            compose_oneoff: false,
         }
     }
 

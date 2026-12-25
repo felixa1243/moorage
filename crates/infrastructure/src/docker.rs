@@ -296,6 +296,7 @@ fn summary(container: bollard::models::ContainerSummary) -> ContainerSummary {
         Some(State::DEAD) => ContainerStatus::Dead,
         _ => ContainerStatus::Unknown,
     };
+    let mut labels = container.labels.unwrap_or_default();
     ContainerSummary {
         id: container.id.unwrap_or_default(),
         name: name(container.names.unwrap_or_default().into_iter().next()),
@@ -304,9 +305,10 @@ fn summary(container: bollard::models::ContainerSummary) -> ContainerSummary {
         status_text: container.status.unwrap_or_default(),
         ports: map_ports(container.ports.unwrap_or_default()),
         created: container.created.unwrap_or_default(),
-        compose_project: container
-            .labels
-            .and_then(|mut labels| labels.remove("com.docker.compose.project")),
+        compose_project: labels.remove("com.docker.compose.project"),
+        compose_oneoff: labels
+            .get("com.docker.compose.oneoff")
+            .is_some_and(|value| value == "True"),
     }
 }
 
@@ -413,5 +415,23 @@ mod tests {
         assert_eq!(http_body(ok).unwrap(), b"{}");
         assert!(http_body(b"HTTP/1.0 500 Internal Server Error\r\n\r\n{}").is_err());
         assert!(http_body(b"HTTP/1.0 200 OK\r\n").is_err());
+    }
+
+    #[test]
+    fn summary_reads_compose_labels() {
+        let labelled = |oneoff: &str| {
+            let labels = [
+                ("com.docker.compose.project", "shop"),
+                ("com.docker.compose.oneoff", oneoff),
+            ];
+            summary(bollard::models::ContainerSummary {
+                labels: Some(labels.map(|(k, v)| (k.into(), v.into())).into()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(labelled("True").compose_project.as_deref(), Some("shop"));
+        assert!(labelled("True").compose_oneoff);
+        assert!(!labelled("False").compose_oneoff);
+        assert!(!summary(Default::default()).compose_oneoff);
     }
 }

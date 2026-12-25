@@ -46,7 +46,11 @@ pub enum Command {
     /// Slow. Ignored while a load is in progress.
     LoadSystem,
     /// Deletes for good: send it only after the user confirmed.
-    Prune(PruneKind),
+    /// Does nothing unless `profile`, the one the user saw, is still selected and connected.
+    Prune {
+        profile: String,
+        kind: PruneKind,
+    },
     /// By container id.
     OpenShell(String),
     SetTerminal(Terminal),
@@ -194,6 +198,8 @@ enum Event {
     Containers(Result<Vec<ContainerSummary>>),
     ContainerDone {
         id: String,
+        /// Set for a project action, whose errors must say which container failed.
+        name: Option<String>,
         result: Result<()>,
     },
     VmDone {
@@ -207,7 +213,11 @@ enum Event {
     Logs(LogBatch),
     Inspected(Result<ContainerDetail>),
     System(Result<(SystemSnapshot, Option<DomainError>)>),
-    Pruned(PruneKind, Result<u64>),
+    Pruned {
+        profile: String,
+        kind: PruneKind,
+        result: Result<u64>,
+    },
     Terminals(Result<(Vec<Terminal>, Terminal)>),
     /// Of opening a shell or saving the terminal choice.
     TerminalDone(Result<()>),
@@ -264,13 +274,16 @@ impl Backend {
                 }
             }
             Command::Vm(action) => self.vm_action(action),
-            Command::Container { id, action } => self.container_action(id, action),
+            Command::Container { id, action } => self.container_action(id, None, action),
             Command::Project { name, start } => {
+                // shortcut: starts all at once, ignoring `depends_on`; order them by the
+                // `com.docker.compose.depends_on` label if services fail because of it.
                 for container in self.state.containers.clone().iter() {
                     if container.compose_project.as_ref() == Some(&name)
-                        && let Some(action) = project_action(&container.status, start)
+                        && let Some(action) = project_action(container, start)
                     {
-                        self.container_action(container.id.clone(), action);
+                        let name = Some(container.name.clone());
+                        self.container_action(container.id.clone(), name, action);
                     }
                 }
             }
@@ -296,18 +309,7 @@ impl Backend {
                     self.load_system();
                 }
             }
-            Command::Prune(kind) => {
-                let Some(system) = self.system.clone() else {
-                    return;
-                };
-                if self.state.pruning.is_none() {
-                    self.state.pruning = Some(kind);
-                    self.tasks.spawn(async move {
-                        let prune = async move { system.prune(kind).await };
-                        Event::Pruned(kind, catch_panic(prune).await)
-                    });
-                }
-            }
+            Command::Prune { profile, kind } => self.prune(profile, kind),
             Command::OpenShell(id) => self.open_shell(id),
             Command::SetTerminal(choice) => {
                 self.state.terminal = choice;
@@ -352,10 +354,12 @@ impl Backend {
                     self.error_toast(error);
                 }
             }
-            Event::ContainerDone { id, result } => {
+            Event::ContainerDone { id, name, result } => {
                 self.state.busy.remove(&id);
-                if let Err(error) = result {
-                    self.error_toast(error);
+                match (result, name) {
+                    (Ok(()), _) => {}
+                    (Err(error), Some(name)) => self.toast(format!("{name}: {error}"), true),
+                    (Err(error), None) => self.error_toast(error),
                 }
                 self.refresh_containers();
             }
@@ -411,23 +415,30 @@ impl Backend {
                     self.error_toast(error);
                 }
             }
-            Event::Pruned(kind, result) => {
-                self.state.pruning = None;
+            Event::Pruned {
+                profile,
+                kind,
+                result,
+            } => {
+                self.state.pruning.remove(&profile);
                 match result {
                     Ok(reclaimed) => {
                         let what = match kind {
-                            PruneKind::Containers => "Stopped containers",
-                            PruneKind::Images => "Dangling images",
-                            PruneKind::Volumes => "Unused volumes",
+                            PruneKind::Containers => "stopped containers",
+                            PruneKind::Images => "dangling images",
+                            PruneKind::Volumes => "unused volumes",
                         };
                         let reclaimed = format_bytes(reclaimed);
-                        self.toast(format!("{what} pruned, {reclaimed} reclaimed."), false);
+                        let message = format!("{profile}: {what} pruned, {reclaimed} reclaimed.");
+                        self.toast(message, false);
                     }
-                    Err(error) => self.error_toast(error),
+                    Err(error) => self.toast(format!("{profile}: {error}"), true),
                 }
-                // Replaces a load from before the prune.
-                self.load_system();
-                self.refresh_containers();
+                if profile == self.state.selected {
+                    // Replaces a load from before the prune.
+                    self.load_system();
+                    self.refresh_containers();
+                }
             }
             Event::Terminals(Ok((available, chosen))) => {
                 self.state.terminals = available;
@@ -441,7 +452,7 @@ impl Backend {
     }
 
     /// Ignored while the container is busy.
-    fn container_action(&mut self, id: String, action: ContainerAction) {
+    fn container_action(&mut self, id: String, name: Option<String>, action: ContainerAction) {
         let Some(containers) = self.containers.clone() else {
             return;
         };
@@ -450,9 +461,34 @@ impl Backend {
                 let target = id.clone();
                 let act = async move { containers.act(&target, action).await };
                 let result = catch_panic(act).await;
-                Event::ContainerDone { id, result }
+                Event::ContainerDone { id, name, result }
             });
         }
+    }
+
+    fn prune(&mut self, profile: String, kind: PruneKind) {
+        let system = self.system.clone();
+        let Some(system) = system.filter(|_| profile == self.state.selected) else {
+            let why = if profile == self.state.selected {
+                "Docker is not connected"
+            } else {
+                "another profile is selected now"
+            };
+            return self.toast(format!("Nothing was deleted: {why}."), true);
+        };
+        if self.state.pruning.contains_key(&profile) {
+            return;
+        }
+        self.state.pruning.insert(profile.clone(), kind);
+        self.tasks.spawn(async move {
+            let prune = async move { system.prune(kind).await };
+            let result = catch_panic(prune).await;
+            Event::Pruned {
+                profile,
+                kind,
+                result,
+            }
+        });
     }
 
     fn load_system(&mut self) {
