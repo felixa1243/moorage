@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use domain::{ColimaProfile, ColimaRepository, DomainError, Result, VmAction};
+use domain::{DomainError, Engine, EngineRepository, Result, VmAction};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, spawn_blocking};
 
@@ -9,34 +9,34 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct VmService {
-    repo: Arc<dyn ColimaRepository>,
-    /// One `colima list` at a time, so a hung one does not pile up processes.
+    repo: Arc<dyn EngineRepository>,
+    /// One listing at a time, so a hung one does not pile up processes.
     listing: Arc<Semaphore>,
 }
 
 impl VmService {
-    pub fn new(repo: Arc<dyn ColimaRepository>) -> Self {
+    pub fn new(repo: Arc<dyn EngineRepository>) -> Self {
         Self {
             repo,
             listing: Arc::new(Semaphore::new(1)),
         }
     }
 
-    pub async fn profiles(&self) -> Result<Vec<ColimaProfile>> {
+    pub async fn profiles(&self) -> Result<Vec<Engine>> {
         let list = async {
             let permit = self.listing.clone().acquire_owned().await;
             let repo = self.repo.clone();
             spawn_blocking(move || {
                 // Held by the thread: it outlives a timeout or an aborted caller.
                 let _permit = permit;
-                repo.list_profiles()
+                repo.list_engines()
             })
             .await
             .map_err(join_error)?
         };
         tokio::time::timeout(LIST_TIMEOUT, list)
             .await
-            .map_err(|_| DomainError::Command("colima list timed out.".into()))?
+            .map_err(|_| DomainError::Command("Listing the Docker engines timed out.".into()))?
     }
 
     pub async fn run(&self, profile: String, action: VmAction) -> Result<()> {
@@ -59,20 +59,20 @@ mod tests {
 
     use super::*;
 
-    /// `list_profiles` hangs until the sender is dropped.
+    /// `list_engines` hangs until the sender is dropped.
     struct Hanging {
         gate: Mutex<Receiver<()>>,
         calls: AtomicUsize,
     }
 
-    impl ColimaRepository for Hanging {
-        fn list_profiles(&self) -> Result<Vec<ColimaProfile>> {
+    impl EngineRepository for Hanging {
+        fn list_engines(&self) -> Result<Vec<Engine>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let _ = self.gate.lock().unwrap().recv();
             Ok(Vec::new())
         }
 
-        fn run(&self, _profile: &str, _action: VmAction) -> Result<()> {
+        fn run(&self, _name: &str, _action: VmAction) -> Result<()> {
             Ok(())
         }
     }

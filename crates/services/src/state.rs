@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::LogView;
 use domain::{
-    ColimaProfile, ContainerDetail, ContainerSummary, DiskUsage, ImageSummary, PruneKind, Terminal,
+    ContainerDetail, ContainerSummary, DiskUsage, Engine, ImageSummary, PruneKind, Terminal,
     VmStatus, VolumeSummary,
 };
 
@@ -24,12 +24,12 @@ pub struct SystemSnapshot {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppState {
-    pub profiles: Vec<ColimaProfile>,
+    pub profiles: Vec<Engine>,
     /// False until the first profile check ends, even in an error. `vm` means nothing before that.
     pub profiles_checked: bool,
     pub selected: String,
-    /// Of the selected profile. `Stopped` when Docker is unreachable, even if `profiles`, which
-    /// holds what Colima reports, still says `Running`.
+    /// Of the selected engine. `Stopped` when Docker is unreachable, even if `profiles`, which
+    /// holds what the engine reports, still says `Running`.
     pub vm: VmStatus,
     pub containers: Arc<Vec<ContainerSummary>>,
     /// False while `containers` is empty only because Docker has not listed them yet.

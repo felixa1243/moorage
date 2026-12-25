@@ -735,19 +735,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "colimabar"
-version = "0.1.0"
-dependencies = [
- "domain",
- "gpui",
- "gpui-component",
- "gpui-kit-assets",
- "gpui_platform",
- "infrastructure",
- "services",
-]
-
-[[package]]
 name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3398,6 +3385,19 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "moorage"
+version = "0.1.0"
+dependencies = [
+ "domain",
+ "gpui",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui_platform",
+ "infrastructure",
+ "services",
 ]
 
 [[package]]

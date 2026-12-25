@@ -135,7 +135,7 @@ impl RootView {
     }
 }
 
-/// The only place that sends `Command::Prune`. The profile can vanish under the dialog, which selects
+/// The only place that sends `Command::Prune`. The engine can vanish under the dialog, which selects
 /// another one: the backend then refuses.
 fn confirm_prune(
     kind: PruneKind,
@@ -171,7 +171,7 @@ fn confirm_prune(
         let (view, sent, profile) = (view.clone(), sent.clone(), profile.clone());
         dialog
             .title(title)
-            .description(format!("Profile “{profile}”: {description}"))
+            .description(format!("Engine “{profile}”: {description}"))
             .confirm()
             .ok_text("Delete")
             .ok_variant(ButtonVariant::Danger)

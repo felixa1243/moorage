@@ -1,7 +1,6 @@
 //! In-memory ports. Set the public fields to script behaviour, read them to see what was called.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,12 +21,13 @@ pub fn container(id: &str) -> ContainerSummary {
     }
 }
 
-/// Its socket path is the profile name.
-pub fn profile(name: &str, status: VmStatus) -> ColimaProfile {
-    ColimaProfile {
+/// Its endpoint is the engine name.
+pub fn profile(name: &str, status: VmStatus) -> Engine {
+    Engine {
         name: name.into(),
         status,
-        socket_path: name.into(),
+        endpoint: Endpoint::Unix(name.into()),
+        controllable: true,
     }
 }
 
@@ -135,31 +135,31 @@ impl DockerRepository for MockDocker {
     }
 }
 
-/// Unknown sockets are unreachable.
+/// Unknown endpoints are unreachable.
 #[derive(Default)]
 pub struct MockConnector {
-    pub dockers: Mutex<HashMap<PathBuf, Arc<MockDocker>>>,
+    pub dockers: Mutex<HashMap<Endpoint, Arc<MockDocker>>>,
 }
 
 impl DockerConnector for MockConnector {
-    fn connect(&self, socket: &Path) -> Result<Arc<dyn DockerRepository>> {
-        match self.dockers.lock().unwrap().get(socket) {
+    fn connect(&self, endpoint: &Endpoint) -> Result<Arc<dyn DockerRepository>> {
+        match self.dockers.lock().unwrap().get(endpoint) {
             Some(docker) => Ok(docker.clone()),
             None => Err(DomainError::VmUnreachable("no socket".into())),
         }
     }
 }
 
-/// A successful `run` updates the status of the profile.
-pub struct MockColima {
-    pub profiles: Mutex<Result<Vec<ColimaProfile>>>,
+/// A successful `run` updates the status of the engine.
+pub struct MockEngines {
+    pub profiles: Mutex<Result<Vec<Engine>>>,
     pub run_result: Mutex<Result<()>>,
     pub run_delay: Mutex<Duration>,
     pub runs: Mutex<Vec<(String, VmAction)>>,
 }
 
-impl MockColima {
-    pub fn new(profiles: Result<Vec<ColimaProfile>>) -> Arc<Self> {
+impl MockEngines {
+    pub fn new(profiles: Result<Vec<Engine>>) -> Arc<Self> {
         Arc::new(Self {
             profiles: Mutex::new(profiles),
             run_result: Mutex::new(Ok(())),
@@ -169,8 +169,8 @@ impl MockColima {
     }
 }
 
-impl ColimaRepository for MockColima {
-    fn list_profiles(&self) -> Result<Vec<ColimaProfile>> {
+impl EngineRepository for MockEngines {
+    fn list_engines(&self) -> Result<Vec<Engine>> {
         self.profiles.lock().unwrap().clone()
     }
 
@@ -197,7 +197,7 @@ impl ColimaRepository for MockColima {
 pub struct MockTerminal {
     pub chosen: Mutex<Terminal>,
     pub open_result: Mutex<Result<()>>,
-    pub opened: Mutex<Vec<(Terminal, PathBuf, String)>>,
+    pub opened: Mutex<Vec<(Terminal, Endpoint, String)>>,
 }
 
 impl Default for MockTerminal {
@@ -224,8 +224,13 @@ impl TerminalLauncher for MockTerminal {
         Ok(())
     }
 
-    fn open_shell(&self, terminal: Terminal, socket: &Path, container_id: &str) -> Result<()> {
-        let call = (terminal, socket.into(), container_id.into());
+    fn open_shell(
+        &self,
+        terminal: Terminal,
+        endpoint: &Endpoint,
+        container_id: &str,
+    ) -> Result<()> {
+        let call = (terminal, endpoint.clone(), container_id.into());
         self.opened.lock().unwrap().push(call);
         self.open_result.lock().unwrap().clone()
     }

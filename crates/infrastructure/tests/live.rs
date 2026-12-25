@@ -1,21 +1,16 @@
-//! Read-only check against the running `default` profile:
+//! Read-only check against the first running engine:
 //! `cargo test -p infrastructure --test live -- --ignored`
 
-use domain::DockerConnector;
-use infrastructure::{docker::BollardConnector, paths};
+use domain::VmStatus;
 
 #[tokio::test]
-#[ignore = "needs a running Colima"]
+#[ignore = "needs a running Docker engine"]
 async fn pings_and_lists_containers() {
-    let var = |name| std::env::var(name).ok();
-    let home = paths::colima_home(
-        var("COLIMA_HOME").as_deref(),
-        var("XDG_CONFIG_HOME").as_deref(),
-        &std::env::home_dir().unwrap(),
-    );
-    let docker = BollardConnector
-        .connect(&paths::socket_path(&home, "default"))
-        .unwrap();
+    let platform = infrastructure::platform();
+    let engines = platform.engines.list_engines().unwrap();
+    let running = engines.iter().find(|e| e.status == VmStatus::Running);
+    let endpoint = &running.expect("a running engine").endpoint;
+    let docker = platform.docker.connect(endpoint).unwrap();
     docker.ping().await.unwrap();
     docker.list_containers().await.unwrap();
 }

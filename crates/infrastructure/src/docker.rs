@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +15,8 @@ use bollard::query_parameters::{
 };
 use domain::{
     ContainerAction, ContainerDetail, ContainerStatus, ContainerSummary, DiskUsage,
-    DockerConnector, DockerRepository, DomainError, ImageSummary, LogEntry, LogSource, LogStream,
-    Mount, Network, PruneKind, Result, VolumeSummary,
+    DockerConnector, DockerRepository, DomainError, Endpoint, ImageSummary, LogEntry, LogSource,
+    LogStream, Mount, Network, PruneKind, Result, VolumeSummary,
 };
 use futures_util::{Stream, StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,7 +34,12 @@ const TIMEOUT_SECS: u64 = 120;
 pub struct BollardConnector;
 
 impl DockerConnector for BollardConnector {
-    fn connect(&self, path: &Path) -> Result<Arc<dyn DockerRepository>> {
+    fn connect(&self, endpoint: &Endpoint) -> Result<Arc<dyn DockerRepository>> {
+        let Endpoint::Unix(path) = endpoint else {
+            return Err(DomainError::VmUnreachable(format!(
+                "{endpoint:?} is not supported here"
+            )));
+        };
         let socket = path.to_str().ok_or_else(|| {
             DomainError::VmUnreachable(format!("socket path is not UTF-8: {path:?}"))
         })?;
@@ -43,7 +48,7 @@ impl DockerConnector for BollardConnector {
         Ok(Arc::new(DockerClient {
             raw,
             negotiated: Arc::default(),
-            socket: path.to_path_buf(),
+            socket: path.clone(),
         }))
     }
 }
@@ -386,7 +391,10 @@ mod tests {
     #[test]
     fn connect_missing_socket_is_unreachable() {
         let socket = temp_dir("connect_missing_socket").join("docker.sock");
-        let error = BollardConnector.connect(&socket).err().unwrap();
+        let error = BollardConnector
+            .connect(&Endpoint::Unix(socket))
+            .err()
+            .unwrap();
         assert!(matches!(error, DomainError::VmUnreachable(_)), "{error:?}");
     }
 

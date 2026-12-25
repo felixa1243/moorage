@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use domain::{DomainError, Result, Terminal, TerminalLauncher};
+use domain::{DomainError, Endpoint, Result, Terminal, TerminalLauncher};
 
 use crate::paths;
 
@@ -39,7 +39,7 @@ impl MacTerminal {
         let home = std::env::home_dir().unwrap_or_default();
         Self {
             applications: "/Applications".into(),
-            settings: home.join("Library/Application Support/colimabar/terminal"),
+            settings: home.join("Library/Application Support/moorage/terminal"),
             dirs: paths::search_dirs(std::env::var("PATH").ok().as_deref()),
         }
     }
@@ -71,7 +71,17 @@ impl TerminalLauncher for MacTerminal {
             .map_err(|e| DomainError::Command(format!("Could not save the terminal choice: {e}")))
     }
 
-    fn open_shell(&self, terminal: Terminal, socket: &Path, container_id: &str) -> Result<()> {
+    fn open_shell(
+        &self,
+        terminal: Terminal,
+        endpoint: &Endpoint,
+        container_id: &str,
+    ) -> Result<()> {
+        let Endpoint::Unix(socket) = endpoint else {
+            return Err(DomainError::Command(format!(
+                "No shell for {endpoint:?} on macOS."
+            )));
+        };
         let docker = paths::find_binary("docker", &self.dirs)
             .ok_or_else(|| DomainError::Command("The docker command was not found.".into()))?;
         let command = shell_command(&docker, socket, container_id)?;
@@ -97,7 +107,6 @@ impl TerminalLauncher for MacTerminal {
 fn launch(terminal: Terminal, command: &str) -> (&'static str, Vec<&str>) {
     let osascript = |script| ("/usr/bin/osascript", vec!["-e", script, command]);
     match terminal {
-        Terminal::TerminalApp => osascript(TERMINAL_APP_SCRIPT),
         Terminal::ITerm2 => osascript(ITERM2_SCRIPT),
         // shortcut: needs Ghostty 1.2+, as 1.1 joins the words after `-e` and so breaks the
         // quoting; pass one joined string if 1.1 must work.
@@ -105,6 +114,8 @@ fn launch(terminal: Terminal, command: &str) -> (&'static str, Vec<&str>) {
             "/usr/bin/open",
             vec!["-na", "Ghostty", "--args", "-e", "/bin/sh", "-c", command],
         ),
+        // `TerminalApp`; the rest are not offered on macOS.
+        _ => osascript(TERMINAL_APP_SCRIPT),
     }
 }
 
@@ -201,7 +212,7 @@ mod tests {
         }
         MacTerminal {
             applications: dir.join("Applications"),
-            settings: dir.join("Application Support/colimabar/terminal"),
+            settings: dir.join("Application Support/moorage/terminal"),
             dirs: vec![dir],
         }
     }
@@ -231,7 +242,11 @@ mod tests {
     #[test]
     fn missing_docker_is_an_error() {
         let mac = terminal("terminal_no_docker", &[]);
-        let result = mac.open_shell(Terminal::TerminalApp, Path::new("/sock"), "abc");
+        let result = mac.open_shell(
+            Terminal::TerminalApp,
+            &Endpoint::Unix("/sock".into()),
+            "abc",
+        );
         assert!(matches!(result, Err(DomainError::Command(_))));
     }
 }

@@ -1,7 +1,9 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+const FALLBACK_DIRS: [&str; 0] = [];
 // A Finder launch gets a minimal PATH, so also look where Homebrew and MacPorts install.
+#[cfg(unix)]
 const FALLBACK_DIRS: [&str; 5] = [
     "/opt/homebrew/bin",
     "/usr/local/bin",
@@ -22,10 +24,21 @@ pub fn search_dirs(path_env: Option<&str>) -> Vec<PathBuf> {
 }
 
 pub fn find_binary(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter().map(|dir| dir.join(name)).find(|path| {
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    dirs.iter()
+        .map(|dir| dir.join(&file))
+        .find(|path| path.metadata().is_ok_and(|m| m.is_file() && executable(&m)))
+}
+
+#[cfg(unix)]
+fn executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(windows)]
+fn executable(_: &std::fs::Metadata) -> bool {
+    true
 }
 
 pub fn colima_home(
@@ -48,7 +61,7 @@ pub fn socket_path(colima_home: &Path, profile: &str) -> PathBuf {
     colima_home.join(profile).join("docker.sock")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::testing::{temp_dir, write_file};
@@ -78,6 +91,8 @@ mod tests {
 
     #[test]
     fn finds_binary_outside_path() {
+        #[cfg(windows)]
+        const FALLBACK_DIRS: [&str; 0] = [];
         // A Finder launch has a minimal PATH: the fallback dirs must still be searched.
         assert_eq!(search_dirs(Some("")), FALLBACKS.map(PathBuf::from));
         let dir = temp_dir("finds_binary_outside_path");

@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -6,7 +5,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 
 use crate::{
-    ColimaProfile, ContainerAction, ContainerDetail, ContainerSummary, DiskUsage, ImageSummary,
+    ContainerAction, ContainerDetail, ContainerSummary, DiskUsage, Endpoint, Engine, ImageSummary,
     LogEntry, PruneKind, Result, Terminal, VmAction, VolumeSummary,
 };
 
@@ -28,20 +27,22 @@ pub trait DockerRepository: Send + Sync {
 }
 
 pub trait DockerConnector: Send + Sync {
-    fn connect(&self, socket: &Path) -> Result<Arc<dyn DockerRepository>>;
+    fn connect(&self, endpoint: &Endpoint) -> Result<Arc<dyn DockerRepository>>;
 }
 
 /// Blocking; callers use `spawn_blocking`.
-pub trait ColimaRepository: Send + Sync {
-    fn list_profiles(&self) -> Result<Vec<ColimaProfile>>;
-    fn run(&self, profile: &str, action: VmAction) -> Result<()>;
+pub trait EngineRepository: Send + Sync {
+    /// `EngineNotFound` when there is none and none can be started.
+    fn list_engines(&self) -> Result<Vec<Engine>>;
+    fn run(&self, name: &str, action: VmAction) -> Result<()>;
 }
 
 /// Blocking.
 pub trait TerminalLauncher: Send + Sync {
     fn available(&self) -> Vec<Terminal>;
-    /// The saved choice, or Terminal.app without a usable one.
+    /// The saved choice, or a default without a usable one.
     fn chosen(&self) -> Terminal;
     fn choose(&self, terminal: Terminal) -> Result<()>;
-    fn open_shell(&self, terminal: Terminal, socket: &Path, container_id: &str) -> Result<()>;
+    fn open_shell(&self, terminal: Terminal, endpoint: &Endpoint, container_id: &str)
+    -> Result<()>;
 }

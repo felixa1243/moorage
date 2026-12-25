@@ -2,7 +2,7 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DomainError {
-    ColimaNotFound,
+    EngineNotFound,
     VmUnreachable(String),
     PortConflict { port: u16 },
     NotFound(String),
@@ -13,8 +13,8 @@ pub enum DomainError {
 impl fmt::Display for DomainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ColimaNotFound => f.write_str("Colima was not found."),
-            Self::VmUnreachable(why) => write!(f, "VM is unreachable: {why}"),
+            Self::EngineNotFound => f.write_str("No Docker engine was found."),
+            Self::VmUnreachable(why) => write!(f, "Docker is unreachable: {why}"),
             Self::PortConflict { port } => write!(f, "Host port {port} is already in use."),
             Self::NotFound(what) => write!(f, "Not found: {what}"),
             Self::Docker(message) | Self::Command(message) => f.write_str(message),

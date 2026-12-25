@@ -1,6 +1,6 @@
 use domain::{
-    ColimaProfile, ContainerStatus, DiskUsage, DomainError, LogEntry, PruneKind, Result, Terminal,
-    VmStatus, VolumeSummary,
+    ContainerStatus, DiskUsage, DomainError, Endpoint, Engine, LogEntry, PruneKind, Result,
+    Terminal, VmStatus, VolumeSummary,
 };
 
 use super::*;
@@ -18,7 +18,7 @@ fn fast() -> Timing {
 }
 
 struct Harness {
-    colima: Arc<MockColima>,
+    engines: Arc<MockEngines>,
     connector: Arc<MockConnector>,
     terminal: Arc<MockTerminal>,
     commands: mpsc::Sender<Command>,
@@ -27,21 +27,18 @@ struct Harness {
 
 impl Harness {
     /// The `default` profile has containers `b` and `a`.
-    fn new(profiles: Result<Vec<ColimaProfile>>) -> (Self, Arc<MockDocker>) {
+    fn new(profiles: Result<Vec<Engine>>) -> (Self, Arc<MockDocker>) {
         Self::with_timing(profiles, fast())
     }
 
-    fn with_timing(
-        profiles: Result<Vec<ColimaProfile>>,
-        timing: Timing,
-    ) -> (Self, Arc<MockDocker>) {
-        let colima = MockColima::new(profiles);
+    fn with_timing(profiles: Result<Vec<Engine>>, timing: Timing) -> (Self, Arc<MockDocker>) {
+        let engines = MockEngines::new(profiles);
         let docker = MockDocker::new(&["b", "a"]);
         let connector = Arc::new(MockConnector::default());
         connector.add("default", &docker);
         let terminal = Arc::new(MockTerminal::default());
         let deps = Deps {
-            colima: colima.clone(),
+            engines: engines.clone(),
             docker: connector.clone(),
             terminal: terminal.clone(),
         };
@@ -49,7 +46,7 @@ impl Harness {
         let (state_tx, state) = watch::channel(Arc::default());
         tokio::spawn(run(deps, command_rx, state_tx, timing));
         let harness = Self {
-            colima,
+            engines,
             connector,
             terminal,
             commands,
@@ -101,7 +98,7 @@ impl Harness {
 impl MockConnector {
     fn add(&self, socket: &str, docker: &Arc<MockDocker>) {
         let mut dockers = self.dockers.lock().unwrap();
-        dockers.insert(socket.into(), docker.clone());
+        dockers.insert(Endpoint::Unix(socket.into()), docker.clone());
     }
 }
 
@@ -133,13 +130,13 @@ async fn stopped_vm_shows_no_containers() {
 async fn external_start_is_picked_up() {
     let (mut h, _) = Harness::stopped();
     h.until("profiles", |s| !s.profiles.is_empty()).await;
-    *h.colima.profiles.lock().unwrap() = Ok(vec![profile("default", VmStatus::Running)]);
+    *h.engines.profiles.lock().unwrap() = Ok(vec![profile("default", VmStatus::Running)]);
     h.until_containers(&["a", "b"]).await;
 }
 
 #[tokio::test]
-async fn missing_colima_is_not_found() {
-    let (mut h, _) = Harness::new(Err(DomainError::ColimaNotFound));
+async fn missing_engine_is_not_found() {
+    let (mut h, _) = Harness::new(Err(DomainError::EngineNotFound));
     let state = h.until("not found", |s| s.vm == VmStatus::NotFound).await;
     assert!(state.toasts.is_empty());
 }
@@ -155,7 +152,7 @@ async fn first_profile_is_selected_without_default() {
 #[tokio::test]
 async fn start_goes_starting_then_running_with_containers() {
     let (mut h, docker) = Harness::stopped();
-    *h.colima.run_delay.lock().unwrap() = SLOW;
+    *h.engines.run_delay.lock().unwrap() = SLOW;
     *docker.ping.lock().unwrap() = Err(DomainError::VmUnreachable("booting".into()));
     h.until("profiles", |s| !s.profiles.is_empty()).await;
     h.send(Command::Vm(VmAction::Start)).await;
@@ -168,7 +165,7 @@ async fn start_goes_starting_then_running_with_containers() {
     let state = h.until("running", |s| s.vm == VmStatus::Running).await;
     assert!(state.toasts.is_empty());
     h.until_containers(&["a", "b"]).await;
-    let runs = h.colima.runs.lock().unwrap().clone();
+    let runs = h.engines.runs.lock().unwrap().clone();
     assert_eq!(runs, [("default".to_string(), VmAction::Start)]);
 }
 
@@ -186,7 +183,7 @@ async fn start_without_docker_times_out() {
 #[tokio::test]
 async fn failed_start_becomes_toast() {
     let (mut h, _) = Harness::stopped();
-    *h.colima.run_result.lock().unwrap() = Err(command_error("no disk"));
+    *h.engines.run_result.lock().unwrap() = Err(command_error("no disk"));
     h.send(Command::Vm(VmAction::Start)).await;
     let state = h.until("toast", |s| !s.toasts.is_empty()).await;
     assert_eq!(state.toasts[0].message, "no disk");
@@ -197,7 +194,7 @@ async fn failed_start_becomes_toast() {
 async fn stop_goes_stopping_then_stopped() {
     let (mut h, _) = Harness::running();
     h.until_containers(&["a", "b"]).await;
-    *h.colima.run_delay.lock().unwrap() = SLOW;
+    *h.engines.run_delay.lock().unwrap() = SLOW;
     h.send(Command::Vm(VmAction::Stop)).await;
     let state = h.until("stopping", |s| s.vm == VmStatus::Stopping).await;
     assert!(state.containers.is_empty());
@@ -212,7 +209,7 @@ async fn slow_vm_start_does_not_block_toast_dismiss() {
     *docker.action_result.lock().unwrap() = Err(command_error("boom"));
     h.act("a").await;
     let id = h.until("toast", |s| !s.toasts.is_empty()).await.toasts[0].id;
-    *h.colima.run_delay.lock().unwrap() = SLOW;
+    *h.engines.run_delay.lock().unwrap() = SLOW;
     h.send(Command::Vm(VmAction::Restart)).await;
     h.send(Command::DismissToast(id)).await;
     let state = h.until("dismissed", |s| s.toasts.is_empty()).await;
@@ -293,14 +290,14 @@ async fn error_toasts_keep_newest_three_until_dismissed() {
 async fn vm_dying_clears_containers() {
     let (mut h, docker) = Harness::running();
     h.until_containers(&["a", "b"]).await;
-    *h.colima.profiles.lock().unwrap() = Ok(vec![profile("default", VmStatus::Stopped)]);
+    *h.engines.profiles.lock().unwrap() = Ok(vec![profile("default", VmStatus::Stopped)]);
     *docker.containers.lock().unwrap() = Err(DomainError::VmUnreachable("gone".into()));
     let state = h.until("stopped", |s| s.vm == VmStatus::Stopped).await;
     assert!(state.containers.is_empty());
     assert!(state.toasts.is_empty());
     // Still alive: it reconnects once the VM is back.
     *docker.containers.lock().unwrap() = Ok(vec![container("c")]);
-    *h.colima.profiles.lock().unwrap() = Ok(vec![profile("default", VmStatus::Running)]);
+    *h.engines.profiles.lock().unwrap() = Ok(vec![profile("default", VmStatus::Running)]);
     h.until_containers(&["c"]).await;
 }
 
@@ -335,7 +332,7 @@ async fn vm_action_of_previous_profile_does_not_change_the_selected_one() {
         profile("work", VmStatus::Stopped),
     ]));
     h.until("profiles", |s| !s.profiles.is_empty()).await;
-    *h.colima.run_delay.lock().unwrap() = SLOW;
+    *h.engines.run_delay.lock().unwrap() = SLOW;
     h.send(Command::Vm(VmAction::Start)).await;
     h.send(Command::SelectProfile("work".into())).await;
     let state = h.until("work", |s| s.selected == "work").await;
@@ -359,7 +356,7 @@ async fn spawn_publishes_from_its_own_thread() {
     let connector = Arc::new(MockConnector::default());
     connector.add("default", &MockDocker::new(&["a"]));
     let mut handle = spawn(Deps {
-        colima: MockColima::new(Ok(vec![profile("default", VmStatus::Running)])),
+        engines: MockEngines::new(Ok(vec![profile("default", VmStatus::Running)])),
         docker: connector,
         terminal: Arc::new(MockTerminal::default()),
     });
@@ -416,7 +413,7 @@ async fn start_while_unreachable_goes_from_starting_to_running() {
         !s.profiles.is_empty() && s.vm == VmStatus::Stopped
     })
     .await;
-    *h.colima.run_delay.lock().unwrap() = SLOW;
+    *h.engines.run_delay.lock().unwrap() = SLOW;
     h.send(Command::Vm(VmAction::Start)).await;
     h.until("starting", |s| s.vm == VmStatus::Starting).await;
     *docker.ping.lock().unwrap() = Ok(());
@@ -462,7 +459,7 @@ async fn repeated_background_error_toasts_once() {
 }
 
 #[tokio::test]
-async fn repeated_colima_list_error_toasts_once() {
+async fn repeated_engine_list_error_toasts_once() {
     let (mut h, _) = Harness::new(Err(command_error("bad config")));
     let state = h.until("toast", |s| !s.toasts.is_empty()).await;
     h.send(Command::DismissToast(state.toasts[0].id)).await;
@@ -490,7 +487,7 @@ async fn panicked_action_does_not_stay_busy() {
 async fn profiles_are_checked_once_the_first_listing_ends() {
     for profiles in [
         Ok(Vec::new()),
-        Err(DomainError::ColimaNotFound),
+        Err(DomainError::EngineNotFound),
         Err(command_error("bad config")),
     ] {
         let (mut h, _) = Harness::new(profiles);
@@ -525,27 +522,27 @@ async fn stop_and_restart_work_while_docker_is_unreachable() {
             s.vm == VmStatus::Stopped && s.profiles.iter().any(|p| p.status == VmStatus::Running)
         })
         .await;
-        *h.colima.run_delay.lock().unwrap() = SLOW;
+        *h.engines.run_delay.lock().unwrap() = SLOW;
         h.send(Command::Vm(action.clone())).await;
         h.until("during", |s| s.vm == during).await;
         *docker.ping.lock().unwrap() = Ok(());
         let state = h.until("done", |s| s.vm != during).await;
         assert_eq!(state.vm, after);
         assert_eq!(state.profiles[0].status, after);
-        let runs = h.colima.runs.lock().unwrap().clone();
+        let runs = h.engines.runs.lock().unwrap().clone();
         assert_eq!(runs, [("default".to_string(), action)]);
     }
 }
 
 #[tokio::test]
-async fn colima_removed_while_unreachable_stays_not_found() {
+async fn engine_removed_while_unreachable_stays_not_found() {
     let (mut h, docker) = Harness::running();
     *docker.ping.lock().unwrap() = unreachable();
     h.until("unreachable", |s| {
         s.profiles_checked && s.vm == VmStatus::Stopped
     })
     .await;
-    *h.colima.profiles.lock().unwrap() = Err(DomainError::ColimaNotFound);
+    *h.engines.profiles.lock().unwrap() = Err(DomainError::EngineNotFound);
     h.until("not found", |s| s.vm == VmStatus::NotFound).await;
     h.stays("not found", |s| s.vm == VmStatus::NotFound).await;
 }
@@ -945,8 +942,12 @@ async fn shell_opens_in_the_chosen_terminal() {
     h.send(Command::OpenShell("a".into())).await;
     let state = h.until("toast", |s| !s.toasts.is_empty()).await;
     assert_eq!(state.toasts[0].message, "not allowed");
-    // The mock socket is the profile name.
-    let expected = (Terminal::Ghostty, "default".into(), "a".to_string());
+    // The mock endpoint is the engine name.
+    let expected = (
+        Terminal::Ghostty,
+        Endpoint::Unix("default".into()),
+        "a".to_string(),
+    );
     assert_eq!(*h.terminal.opened.lock().unwrap(), [expected]);
     assert_eq!(*h.terminal.chosen.lock().unwrap(), Terminal::Ghostty);
 }
@@ -956,7 +957,7 @@ async fn saved_terminal_is_loaded() {
     let terminal = Arc::new(MockTerminal::default());
     *terminal.chosen.lock().unwrap() = Terminal::Ghostty;
     let mut handle = spawn(Deps {
-        colima: MockColima::new(Ok(Vec::new())),
+        engines: MockEngines::new(Ok(Vec::new())),
         docker: Arc::new(MockConnector::default()),
         terminal,
     });

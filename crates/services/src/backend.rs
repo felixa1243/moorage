@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use domain::{
-    ColimaProfile, ColimaRepository, ContainerAction, ContainerDetail, ContainerSummary,
-    DockerConnector, DomainError, LogStream, PruneKind, Result, Terminal, TerminalLauncher,
-    VmAction, VmStatus,
+    ContainerAction, ContainerDetail, ContainerSummary, DockerConnector, DomainError, Endpoint,
+    Engine, EngineRepository, LogStream, PruneKind, Result, Terminal, TerminalLauncher, VmAction,
+    VmStatus,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinSet, spawn_blocking};
@@ -57,7 +56,7 @@ pub enum Command {
 }
 
 pub struct Deps {
-    pub colima: Arc<dyn ColimaRepository>,
+    pub engines: Arc<dyn EngineRepository>,
     pub docker: Arc<dyn DockerConnector>,
     pub terminal: Arc<dyn TerminalLauncher>,
 }
@@ -127,7 +126,7 @@ pub async fn run(
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     }
     let mut backend = Backend {
-        vm: VmService::new(deps.colima),
+        vm: VmService::new(deps.engines),
         connector: deps.docker,
         terminal: deps.terminal,
         ready_timeout: timing.ready_timeout,
@@ -193,7 +192,7 @@ pub async fn run(
 }
 
 enum Event {
-    Profiles(Result<Vec<ColimaProfile>>),
+    Profiles(Result<Vec<Engine>>),
     Connected(Result<(ContainerService, SystemService, Vec<ContainerSummary>)>),
     Containers(Result<Vec<ContainerSummary>>),
     ContainerDone {
@@ -207,7 +206,7 @@ enum Event {
         /// The status to assume when `profiles` failed.
         status: VmStatus,
         result: Result<()>,
-        profiles: Result<Vec<ColimaProfile>>,
+        profiles: Result<Vec<Engine>>,
     },
     ToastExpired(u64),
     Logs(LogBatch),
@@ -473,7 +472,7 @@ impl Backend {
             let why = if profile == self.state.selected {
                 "Docker is not connected"
             } else {
-                "another profile is selected now"
+                "another engine is selected now"
             };
             return self.toast(format!("Nothing was deleted: {why}."), true);
         };
@@ -504,7 +503,7 @@ impl Backend {
     fn open_shell(&mut self, id: String) {
         let mut profiles = self.state.profiles.iter();
         let profile = profiles.find(|p| p.name == self.state.selected);
-        let Some(socket) = profile.map(|p| p.socket_path.clone()) else {
+        let Some(endpoint) = profile.map(|p| p.endpoint.clone()) else {
             return;
         };
         if !self.state.containers.iter().any(|c| c.id == id) {
@@ -512,7 +511,7 @@ impl Backend {
         }
         let (terminal, choice) = (self.terminal.clone(), self.state.terminal);
         self.tasks.spawn(async move {
-            let open = move || terminal.open_shell(choice, &socket, &id);
+            let open = move || terminal.open_shell(choice, &endpoint, &id);
             Event::TerminalDone(blocking(open).await)
         });
     }
@@ -611,7 +610,7 @@ impl Backend {
         }
     }
 
-    fn apply_profiles(&mut self, result: Result<Vec<ColimaProfile>>) {
+    fn apply_profiles(&mut self, result: Result<Vec<Engine>>) {
         self.state.profiles_checked = true;
         match result {
             Ok(profiles) => {
@@ -627,7 +626,7 @@ impl Backend {
                 self.state.profiles = profiles;
                 self.sync_vm();
             }
-            Err(DomainError::ColimaNotFound) => {
+            Err(DomainError::EngineNotFound) => {
                 self.state.profiles.clear();
                 // Otherwise `poll` keeps calling `sync_vm`, which turns NotFound into Stopped.
                 self.unreachable = false;
@@ -662,7 +661,7 @@ impl Backend {
             .unwrap_or(VmStatus::Stopped);
 
         let running = profile.filter(|_| self.state.vm == VmStatus::Running);
-        let Some(socket) = running.map(|p| p.socket_path.clone()) else {
+        let Some(endpoint) = running.map(|p| p.endpoint.clone()) else {
             return self.disconnect();
         };
         if self.unreachable {
@@ -672,7 +671,7 @@ impl Backend {
             let connector = self.connector.clone();
             let limit = self.docker_timeout;
             self.docker_task.spawn(async move {
-                Event::Connected(or_unreachable(limit, connect(&*connector, &socket)).await)
+                Event::Connected(or_unreachable(limit, connect(&*connector, &endpoint)).await)
             });
         }
     }
@@ -758,9 +757,9 @@ async fn blocking<T: Send + 'static>(
 
 async fn connect(
     connector: &dyn DockerConnector,
-    socket: &Path,
+    endpoint: &Endpoint,
 ) -> Result<(ContainerService, SystemService, Vec<ContainerSummary>)> {
-    let docker = connector.connect(socket)?;
+    let docker = connector.connect(endpoint)?;
     docker.ping().await?;
     let service = ContainerService::new(docker.clone());
     let containers = service.list().await?;
@@ -769,16 +768,16 @@ async fn connect(
 
 /// Returns once Docker answers; the caller sets the time limit.
 async fn wait_ready(vm: VmService, connector: Arc<dyn DockerConnector>, name: String) {
-    let mut socket = None;
+    let mut endpoint = None;
     loop {
-        if socket.is_none() {
-            // The first start creates the profile, so its socket may be unknown until now.
+        if endpoint.is_none() {
+            // The first start creates the profile, so its endpoint may be unknown until now.
             let profiles = vm.profiles().await.unwrap_or_default();
             let profile = profiles.into_iter().find(|p| p.name == name);
-            socket = profile.map(|p| p.socket_path);
+            endpoint = profile.map(|p| p.endpoint);
         }
-        if let Some(socket) = &socket
-            && let Ok(docker) = connector.connect(socket)
+        if let Some(endpoint) = &endpoint
+            && let Ok(docker) = connector.connect(endpoint)
             && docker.ping().await.is_ok()
         {
             return;

@@ -103,11 +103,24 @@ pub enum VmStatus {
     Running,
 }
 
+/// How to reach the Docker API of an engine.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Endpoint {
+    Unix(PathBuf),
+    /// A Windows named pipe.
+    Pipe(String),
+    /// Docker inside this WSL distro.
+    Wsl(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub struct ColimaProfile {
+pub struct Engine {
+    /// Unique.
     pub name: String,
     pub status: VmStatus,
-    pub socket_path: PathBuf,
+    pub endpoint: Endpoint,
+    /// False for an engine of another app: it can be used, but not started or stopped.
+    pub controllable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +167,15 @@ pub enum Terminal {
     TerminalApp,
     ITerm2,
     Ghostty,
+    GnomeTerminal,
+    Konsole,
+    XfceTerminal,
+    Kitty,
+    Alacritty,
+    /// Debian's `x-terminal-emulator`.
+    XTerminal,
+    /// A Windows console window.
+    Console,
 }
 
 impl Terminal {
@@ -162,6 +184,13 @@ impl Terminal {
             Self::TerminalApp => "Terminal",
             Self::ITerm2 => "iTerm2",
             Self::Ghostty => "Ghostty",
+            Self::GnomeTerminal => "GNOME Terminal",
+            Self::Konsole => "Konsole",
+            Self::XfceTerminal => "Xfce Terminal",
+            Self::Kitty => "kitty",
+            Self::Alacritty => "Alacritty",
+            Self::XTerminal => "Default Terminal",
+            Self::Console => "Console",
         }
     }
 }

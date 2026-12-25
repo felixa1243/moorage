@@ -1,5 +1,5 @@
 [package]
-name = "colimabar"
+name = "moorage"
 edition.workspace = true
 version.workspace = true
 

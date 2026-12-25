@@ -6,7 +6,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use domain::{ColimaProfile, ColimaRepository, DomainError, Result, VmAction, VmStatus};
+use domain::{DomainError, Endpoint, Engine, EngineRepository, Result, VmAction, VmStatus};
 use serde::Deserialize;
 
 use crate::paths;
@@ -40,7 +40,7 @@ impl ColimaCli {
             .binary
             .clone()
             .or_else(|| paths::find_binary("colima", &self.dirs))
-            .ok_or(DomainError::ColimaNotFound)?;
+            .ok_or(DomainError::EngineNotFound)?;
         // `colima start` shells out to limactl and docker, so the child needs the same dirs.
         let path =
             std::env::join_paths(&self.dirs).map_err(|e| DomainError::Command(e.to_string()))?;
@@ -52,7 +52,7 @@ impl ColimaCli {
 
 fn spawn_error(error: io::Error) -> DomainError {
     match error.kind() {
-        ErrorKind::NotFound => DomainError::ColimaNotFound,
+        ErrorKind::NotFound => DomainError::EngineNotFound,
         _ => DomainError::Command(error.to_string()),
     }
 }
@@ -97,7 +97,7 @@ fn stderr_file() -> io::Result<(PathBuf, File)> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let path = std::env::temp_dir().join(format!(
-        "colimabar-{}-{nanos}-{}.stderr",
+        "moorage-{}-{nanos}-{}.stderr",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -109,8 +109,8 @@ fn stderr_file() -> io::Result<(PathBuf, File)> {
     Ok((path, file))
 }
 
-impl ColimaRepository for ColimaCli {
-    fn list_profiles(&self) -> Result<Vec<ColimaProfile>> {
+impl EngineRepository for ColimaCli {
+    fn list_engines(&self) -> Result<Vec<Engine>> {
         let output = self
             .command(&["list", "--json"])?
             .output()
@@ -168,18 +168,19 @@ struct ListLine {
     runtime: String,
 }
 
-pub fn parse_profiles(json_lines: &str, home: &Path) -> Vec<ColimaProfile> {
+pub fn parse_profiles(json_lines: &str, home: &Path) -> Vec<Engine> {
     json_lines
         .lines()
         .filter_map(|line| serde_json::from_str::<ListLine>(line).ok())
         // "docker+k3s" is a docker profile with Kubernetes enabled.
         .filter(|line| line.runtime.is_empty() || line.runtime.starts_with("docker"))
-        .map(|line| ColimaProfile {
+        .map(|line| Engine {
             status: match line.status.as_str() {
                 "Running" => VmStatus::Running,
                 _ => VmStatus::Stopped,
             },
-            socket_path: paths::socket_path(home, &line.name),
+            endpoint: Endpoint::Unix(paths::socket_path(home, &line.name)),
+            controllable: true,
             name: line.name,
         })
         .collect()
@@ -206,23 +207,23 @@ mod tests {
     #[test]
     fn missing_binary_is_not_found() {
         let cli = ColimaCli::new(None, PathBuf::from("/h"), Vec::new());
-        assert_eq!(cli.list_profiles(), Err(DomainError::ColimaNotFound));
+        assert_eq!(cli.list_engines(), Err(DomainError::EngineNotFound));
         assert_eq!(
             cli.run("default", VmAction::Start),
-            Err(DomainError::ColimaNotFound)
+            Err(DomainError::EngineNotFound)
         );
         let gone = temp_dir("missing_binary_is_not_found").join("colima");
         let cli = ColimaCli::new(Some(gone), PathBuf::from("/h"), Vec::new());
-        assert_eq!(cli.list_profiles(), Err(DomainError::ColimaNotFound));
+        assert_eq!(cli.list_engines(), Err(DomainError::EngineNotFound));
     }
 
     #[test]
     fn binary_installed_after_launch_is_found() {
         let dir = temp_dir("binary_installed_after_launch_is_found");
         let cli = ColimaCli::new(None, dir.clone(), vec![dir.clone()]);
-        assert_eq!(cli.list_profiles(), Err(DomainError::ColimaNotFound));
+        assert_eq!(cli.list_engines(), Err(DomainError::EngineNotFound));
         write_file(&dir.join("colima"), "#!/bin/sh\n", 0o755);
-        assert_eq!(cli.list_profiles(), Ok(Vec::new()));
+        assert_eq!(cli.list_engines(), Ok(Vec::new()));
     }
 
     #[test]
@@ -243,10 +244,11 @@ mod tests {
         let input = format!("time=\"2026-12-25T10:00:00Z\" level=warn msg=\"noise\"\n{SAMPLE}\n");
         assert_eq!(
             parse_profiles(&input, Path::new("/h")),
-            vec![ColimaProfile {
+            vec![Engine {
                 name: "default".into(),
                 status: VmStatus::Stopped,
-                socket_path: "/h/default/docker.sock".into(),
+                endpoint: Endpoint::Unix("/h/default/docker.sock".into()),
+                controllable: true,
             }]
         );
     }
@@ -280,9 +282,10 @@ mod tests {
             &dir,
             &format!("[ \"$*\" = 'list --json' ] || exit 2\necho '{SAMPLE}'"),
         );
-        let profiles = cli.list_profiles().unwrap();
+        let profiles = cli.list_engines().unwrap();
         assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].socket_path, dir.join("default/docker.sock"));
+        let socket = dir.join("default/docker.sock");
+        assert_eq!(profiles[0].endpoint, Endpoint::Unix(socket));
     }
 
     #[test]
