@@ -118,6 +118,7 @@ impl EngineRepository for LinuxEngines {
         let source = self.sources.iter().find(|s| s.name == name);
         let source =
             source.ok_or_else(|| DomainError::Command(format!("Unknown engine: {name:?}")))?;
+        let stop = action == VmAction::Stop;
         let output = self.systemctl(&action_args(source, action))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -127,7 +128,7 @@ impl EngineRepository for LinuxEngines {
                 None => format!("systemctl failed: {}", output.status),
             }));
         }
-        if action == VmAction::Stop {
+        if stop {
             return Ok(());
         }
         // Said now, or the caller would wait in vain for Docker to answer.
