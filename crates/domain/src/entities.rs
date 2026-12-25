@@ -1,0 +1,167 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContainerStatus {
+    Created,
+    Running,
+    Paused,
+    Restarting,
+    Removing,
+    Exited,
+    Dead,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortMapping {
+    pub host_ip: String,
+    pub host_port: Option<u16>,
+    pub container_port: u16,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerSummary {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: ContainerStatus,
+    pub status_text: String,
+    pub ports: Vec<PortMapping>,
+    /// Unix seconds.
+    pub created: i64,
+    pub compose_project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mount {
+    pub source: String,
+    pub destination: String,
+    pub kind: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Network {
+    pub name: String,
+    pub ip: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerDetail {
+    pub id: String,
+    pub name: String,
+    pub env: Vec<(String, String)>,
+    pub mounts: Vec<Mount>,
+    pub networks: Vec<Network>,
+    pub command: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSummary {
+    pub id: String,
+    pub tags: Vec<String>,
+    pub size: u64,
+    pub created: i64,
+    pub dangling: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeSummary {
+    pub name: String,
+    pub driver: String,
+    pub size: Option<u64>,
+    pub in_use: bool,
+}
+
+/// Sizes in bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskUsage {
+    pub images: u64,
+    pub containers: u64,
+    pub volumes: u64,
+}
+
+impl DiskUsage {
+    pub fn total(&self) -> u64 {
+        self.images + self.containers + self.volumes
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VmStatus {
+    NotFound,
+    Stopped,
+    Starting,
+    Stopping,
+    Running,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColimaProfile {
+    pub name: String,
+    pub status: VmStatus,
+    pub socket_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogSource {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogEntry {
+    pub source: LogSource,
+    /// RFC3339.
+    pub timestamp: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VmAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+    Pause,
+    Unpause,
+    Remove { force: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PruneKind {
+    Containers,
+    Images,
+    Volumes,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Terminal {
+    TerminalApp,
+    ITerm2,
+    Ghostty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_usage_total() {
+        let usage = DiskUsage {
+            images: 1,
+            containers: 2,
+            volumes: 3,
+        };
+        assert_eq!(usage.total(), 6);
+    }
+}

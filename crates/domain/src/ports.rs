@@ -1,0 +1,44 @@
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures_core::Stream;
+
+use crate::{
+    ColimaProfile, ContainerAction, ContainerDetail, ContainerSummary, DiskUsage, ImageSummary,
+    LogEntry, PruneKind, Result, Terminal, VmAction, VolumeSummary,
+};
+
+pub type LogStream = Pin<Box<dyn Stream<Item = Result<LogEntry>> + Send>>;
+
+#[async_trait]
+pub trait DockerRepository: Send + Sync {
+    async fn ping(&self) -> Result<()>;
+    async fn list_containers(&self) -> Result<Vec<ContainerSummary>>;
+    async fn inspect_container(&self, id: &str) -> Result<ContainerDetail>;
+    async fn container_action(&self, id: &str, action: ContainerAction) -> Result<()>;
+    /// Follows the log; timestamps are always populated.
+    fn logs(&self, id: &str, tail: usize) -> LogStream;
+    async fn list_images(&self) -> Result<Vec<ImageSummary>>;
+    async fn list_volumes(&self) -> Result<Vec<VolumeSummary>>;
+    async fn disk_usage(&self) -> Result<DiskUsage>;
+    /// Returns bytes reclaimed.
+    async fn prune(&self, kind: PruneKind) -> Result<u64>;
+}
+
+pub trait DockerConnector: Send + Sync {
+    fn connect(&self, socket: &Path) -> Result<Arc<dyn DockerRepository>>;
+}
+
+/// Blocking; callers use `spawn_blocking`.
+pub trait ColimaRepository: Send + Sync {
+    fn list_profiles(&self) -> Result<Vec<ColimaProfile>>;
+    fn run(&self, profile: &str, action: VmAction) -> Result<()>;
+}
+
+/// Blocking.
+pub trait TerminalLauncher: Send + Sync {
+    fn available(&self) -> Vec<Terminal>;
+    fn open_shell(&self, terminal: Terminal, socket: &Path, container_id: &str) -> Result<()>;
+}
