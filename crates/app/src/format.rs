@@ -25,25 +25,6 @@ pub fn age(created: i64, now: i64) -> String {
     }
 }
 
-/// Decimal units, like the `docker` CLI and Finder.
-#[allow(dead_code)] // First used by the system view.
-pub fn bytes(bytes: u64) -> String {
-    if bytes < 1_000 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1_000.0;
-    let mut unit = "KB";
-    for next in ["MB", "GB", "TB"] {
-        // Not 1000, which would show 999,999 bytes as "1000.0 KB".
-        if value < 999.95 {
-            break;
-        }
-        value /= 1_000.0;
-        unit = next;
-    }
-    format!("{value:.1} {unit}")
-}
-
 /// Indexes of the containers whose name or image contains `query`.
 pub fn filter_containers(containers: &[ContainerSummary], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
@@ -104,14 +85,6 @@ mod tests {
         assert_eq!(age(now - 2 * 3_600, now), "2h ago");
         assert_eq!(age(now - 4 * 86_400, now), "4d ago");
         assert_eq!(age(now + 5, now), "0s ago");
-    }
-
-    #[test]
-    fn bytes_formats() {
-        assert_eq!(bytes(0), "0 B");
-        assert_eq!(bytes(1_500), "1.5 KB");
-        assert_eq!(bytes(999_999), "1.0 MB");
-        assert_eq!(bytes(2_000_000_000), "2.0 GB");
     }
 
     #[test]

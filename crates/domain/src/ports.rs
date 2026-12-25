@@ -40,5 +40,8 @@ pub trait ColimaRepository: Send + Sync {
 /// Blocking.
 pub trait TerminalLauncher: Send + Sync {
     fn available(&self) -> Vec<Terminal>;
+    /// The saved choice, or Terminal.app without a usable one.
+    fn chosen(&self) -> Terminal;
+    fn choose(&self, terminal: Terminal) -> Result<()>;
     fn open_shell(&self, terminal: Terminal, socket: &Path, container_id: &str) -> Result<()>;
 }

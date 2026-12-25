@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use gpui_component::{
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem},
     spinner::Spinner,
     v_flex,
@@ -37,6 +39,10 @@ pub struct RootView {
     pub(super) state: Arc<AppState>,
     pub(super) search: Entity<InputState>,
     pub(super) list_scroll: UniformListScrollHandle,
+    pub(super) images_scroll: UniformListScrollHandle,
+    pub(super) volumes_scroll: UniformListScrollHandle,
+    /// Compose projects whose containers are hidden.
+    pub(super) collapsed: BTreeSet<String>,
     pub(super) logs: LogPanel,
     pub(super) inspector_tab: InspectorTab,
     section: Section,
@@ -71,6 +77,11 @@ impl RootView {
                     if this.state.logs != old.logs {
                         this.logs_changed(old.logs.as_ref());
                     }
+                    let connected = this.state.containers_loaded
+                        && (!old.containers_loaded || this.state.selected != old.selected);
+                    if connected {
+                        this.load_system();
+                    }
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -94,6 +105,9 @@ impl RootView {
             state,
             search,
             list_scroll: UniformListScrollHandle::new(),
+            images_scroll: UniformListScrollHandle::new(),
+            volumes_scroll: UniformListScrollHandle::new(),
+            collapsed: BTreeSet::new(),
             logs,
             inspector_tab: InspectorTab::Env,
             section: Section::Containers,
@@ -111,6 +125,39 @@ impl RootView {
             .on_click(cx.listener(move |this, _, _, _| this.backend.send(command())))
     }
 
+    /// Only while the system view is open: loading it makes Docker measure the disk.
+    fn load_system(&self) {
+        if self.section == Section::System {
+            self.backend.send(Command::LoadSystem);
+        }
+    }
+
+    /// Hidden while there is nothing to choose from.
+    fn terminal_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (terminals, chosen) = (self.state.terminals.clone(), self.state.terminal);
+        let view = cx.entity();
+        (terminals.len() > 1).then(|| {
+            Button::new("terminal")
+                .label(format!("Shell in {}", chosen.name()))
+                .icon(IconName::SquareTerminal)
+                .dropdown_caret(true)
+                .small()
+                .dropdown_menu(move |menu, _, _| {
+                    terminals.iter().fold(menu, |menu, &terminal| {
+                        let view = view.clone();
+                        menu.item(
+                            PopupMenuItem::new(terminal.name())
+                                .checked(terminal == chosen)
+                                .on_click(move |_, _, cx| {
+                                    let backend = &view.read(cx).backend;
+                                    backend.send(Command::SetTerminal(terminal));
+                                }),
+                        )
+                    })
+                })
+        })
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let section = |label: &'static str, icon, section, cx: &mut Context<Self>| {
             SidebarMenuItem::new(label)
@@ -118,6 +165,7 @@ impl RootView {
                 .active(self.section == section)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.section = section;
+                    this.load_system();
                     cx.notify();
                 }))
         };
@@ -217,27 +265,39 @@ impl RootView {
             )
             .child(div().w_px().h_4().mx_1().bg(cx.theme().border))
             .child(
-                Self::command_button("refresh", "Refresh", || Command::Refresh, cx)
+                Button::new("refresh")
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.backend.send(Command::Refresh);
+                        this.load_system();
+                    }))
                     .icon(IconName::RefreshCw)
                     .small()
                     .ghost(),
             )
     }
 
-    fn containers_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.state.profiles_checked {
             return empty_state("Checking Colima", "Looking for profiles.").into_any_element();
         }
         match self.state.vm {
+            VmStatus::Running if self.section == Section::System => self.system_section(cx),
             VmStatus::Running => v_flex()
                 .size_full()
                 .child(
-                    div().flex_none().p_4().pb_2().child(
-                        Input::new(&self.search)
-                            .small()
-                            .prefix(IconName::Search)
-                            .cleanable(true),
-                    ),
+                    h_flex()
+                        .flex_none()
+                        .p_4()
+                        .pb_2()
+                        .gap_2()
+                        .child(
+                            Input::new(&self.search)
+                                .small()
+                                .prefix(IconName::Search)
+                                .cleanable(true),
+                        )
+                        .children(self.terminal_menu(cx)),
                 )
                 .child(self.container_list(cx))
                 .children(self.panels(cx))
@@ -262,7 +322,7 @@ impl RootView {
             .into_any_element(),
             VmStatus::Stopped => empty_state(
                 "Colima is stopped",
-                "Start the virtual machine to see its containers.",
+                "Start the virtual machine to see its containers, images and volumes.",
             )
             .content(
                 EmptyContent::new().child(
@@ -353,12 +413,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.section {
-            Section::Containers => self.containers_section(cx),
-            Section::System => {
-                empty_state("Images & Volumes", "Not available yet.").into_any_element()
-            }
-        };
+        let content = self.content(cx);
         h_flex()
             .relative()
             .size_full()

@@ -3,39 +3,24 @@ mod format;
 mod theme;
 mod ui;
 
-use std::path::Path;
 use std::sync::Arc;
 
-use domain::{Result, Terminal, TerminalLauncher};
 use gpui::{
     App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
     WindowOptions, actions, px, size,
 };
 use gpui_component::Root;
-use infrastructure::{colima_cli::ColimaCli, docker::BollardConnector};
+use infrastructure::{colima_cli::ColimaCli, docker::BollardConnector, terminal::MacTerminal};
 use services::Deps;
 use ui::root::RootView;
 
 actions!(colimabar, [Quit]);
 
-/// Stands in until the terminal adapter exists.
-struct NoTerminal;
-
-impl TerminalLauncher for NoTerminal {
-    fn available(&self) -> Vec<Terminal> {
-        vec![]
-    }
-
-    fn open_shell(&self, _: Terminal, _: &Path, _: &str) -> Result<()> {
-        Ok(())
-    }
-}
-
 fn main() {
     let backend = services::spawn(Deps {
         colima: Arc::new(ColimaCli::from_env()),
         docker: Arc::new(BollardConnector),
-        terminal: Arc::new(NoTerminal),
+        terminal: Arc::new(MacTerminal::from_env()),
     });
     gpui_platform::application()
         .with_assets(assets::Assets)
@@ -57,7 +42,7 @@ fn main() {
                     size(px(1080.), px(680.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(1016.), px(420.))),
+                window_min_size: Some(size(px(1044.), px(420.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Colimabar".into()),
                     ..Default::default()

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::LogView;
 use domain::{
-    ColimaProfile, ContainerDetail, ContainerSummary, DiskUsage, ImageSummary, Terminal, VmStatus,
-    VolumeSummary,
+    ColimaProfile, ContainerDetail, ContainerSummary, DiskUsage, ImageSummary, PruneKind, Terminal,
+    VmStatus, VolumeSummary,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +18,8 @@ pub struct Toast {
 pub struct SystemSnapshot {
     pub images: Vec<ImageSummary>,
     pub volumes: Vec<VolumeSummary>,
-    pub usage: DiskUsage,
+    /// `None` if Docker could not tell.
+    pub usage: Option<DiskUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,7 +40,11 @@ pub struct AppState {
     /// The open log. Its lines stay after the container stops.
     pub logs: Option<LogView>,
     pub toasts: Vec<Toast>,
+    /// Loaded on demand; stays while it is loaded again.
     pub system: Option<Arc<SystemSnapshot>>,
+    pub system_loading: bool,
+    /// The prune in progress. Others are ignored until it ends.
+    pub pruning: Option<PruneKind>,
     pub terminals: Vec<Terminal>,
     pub terminal: Terminal,
 }
@@ -58,6 +63,8 @@ impl Default for AppState {
             logs: None,
             toasts: Vec::new(),
             system: None,
+            system_loading: false,
+            pruning: None,
             terminals: Vec::new(),
             terminal: Terminal::TerminalApp,
         }

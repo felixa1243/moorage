@@ -39,6 +39,15 @@ pub struct MockDocker {
     pub actions: Mutex<Vec<(String, ContainerAction)>>,
     /// By container id; opening a log takes it. Others stay open and silent.
     pub logs: Mutex<HashMap<String, LogStream>>,
+    pub images: Mutex<Vec<ImageSummary>>,
+    pub volumes: Mutex<Result<Vec<VolumeSummary>>>,
+    pub volumes_delay: Mutex<Duration>,
+    /// How often the volumes were listed.
+    pub volume_lists: Mutex<usize>,
+    pub usage: Mutex<Result<DiskUsage>>,
+    pub prunes: Mutex<Vec<PruneKind>>,
+    pub prune_result: Mutex<Result<u64>>,
+    pub prune_delay: Mutex<Duration>,
     /// By container id; others are not found.
     pub details: Mutex<HashMap<String, ContainerDetail>>,
 }
@@ -53,6 +62,18 @@ impl MockDocker {
             action_delay: Mutex::default(),
             actions: Mutex::default(),
             logs: Mutex::default(),
+            images: Mutex::default(),
+            volumes: Mutex::new(Ok(Vec::new())),
+            volumes_delay: Mutex::default(),
+            volume_lists: Mutex::default(),
+            usage: Mutex::new(Ok(DiskUsage {
+                images: 0,
+                containers: 0,
+                volumes: 0,
+            })),
+            prunes: Mutex::default(),
+            prune_result: Mutex::new(Ok(0)),
+            prune_delay: Mutex::default(),
             details: Mutex::default(),
         })
     }
@@ -89,23 +110,26 @@ impl DockerRepository for MockDocker {
     }
 
     async fn list_images(&self) -> Result<Vec<ImageSummary>> {
-        Ok(Vec::new())
+        Ok(self.images.lock().unwrap().clone())
     }
 
     async fn list_volumes(&self) -> Result<Vec<VolumeSummary>> {
-        Ok(Vec::new())
+        *self.volume_lists.lock().unwrap() += 1;
+        let result = self.volumes.lock().unwrap().clone();
+        let delay = *self.volumes_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        result
     }
 
     async fn disk_usage(&self) -> Result<DiskUsage> {
-        Ok(DiskUsage {
-            images: 0,
-            containers: 0,
-            volumes: 0,
-        })
+        self.usage.lock().unwrap().clone()
     }
 
-    async fn prune(&self, _kind: PruneKind) -> Result<u64> {
-        Ok(0)
+    async fn prune(&self, kind: PruneKind) -> Result<u64> {
+        self.prunes.lock().unwrap().push(kind);
+        let delay = *self.prune_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        self.prune_result.lock().unwrap().clone()
     }
 }
 
@@ -168,20 +192,40 @@ impl ColimaRepository for MockColima {
     }
 }
 
-#[derive(Default)]
 pub struct MockTerminal {
+    pub chosen: Mutex<Terminal>,
+    pub open_result: Mutex<Result<()>>,
     pub opened: Mutex<Vec<(Terminal, PathBuf, String)>>,
+}
+
+impl Default for MockTerminal {
+    fn default() -> Self {
+        Self {
+            chosen: Mutex::new(Terminal::TerminalApp),
+            open_result: Mutex::new(Ok(())),
+            opened: Mutex::default(),
+        }
+    }
 }
 
 impl TerminalLauncher for MockTerminal {
     fn available(&self) -> Vec<Terminal> {
-        vec![Terminal::TerminalApp]
+        vec![Terminal::TerminalApp, Terminal::Ghostty]
+    }
+
+    fn chosen(&self) -> Terminal {
+        *self.chosen.lock().unwrap()
+    }
+
+    fn choose(&self, terminal: Terminal) -> Result<()> {
+        *self.chosen.lock().unwrap() = terminal;
+        Ok(())
     }
 
     fn open_shell(&self, terminal: Terminal, socket: &Path, container_id: &str) -> Result<()> {
         let call = (terminal, socket.into(), container_id.into());
         self.opened.lock().unwrap().push(call);
-        Ok(())
+        self.open_result.lock().unwrap().clone()
     }
 }
 

@@ -1,4 +1,7 @@
-use domain::{ColimaProfile, DomainError, LogEntry, Result, VmStatus};
+use domain::{
+    ColimaProfile, ContainerStatus, DiskUsage, DomainError, LogEntry, PruneKind, Result, Terminal,
+    VmStatus, VolumeSummary,
+};
 
 use super::*;
 use crate::testing::*;
@@ -17,6 +20,7 @@ fn fast() -> Timing {
 struct Harness {
     colima: Arc<MockColima>,
     connector: Arc<MockConnector>,
+    terminal: Arc<MockTerminal>,
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<Arc<AppState>>,
 }
@@ -35,10 +39,11 @@ impl Harness {
         let docker = MockDocker::new(&["b", "a"]);
         let connector = Arc::new(MockConnector::default());
         connector.add("default", &docker);
+        let terminal = Arc::new(MockTerminal::default());
         let deps = Deps {
             colima: colima.clone(),
             docker: connector.clone(),
-            terminal: Arc::new(MockTerminal::default()),
+            terminal: terminal.clone(),
         };
         let (commands, command_rx) = mpsc::channel(64);
         let (state_tx, state) = watch::channel(Arc::default());
@@ -46,6 +51,7 @@ impl Harness {
         let harness = Self {
             colima,
             connector,
+            terminal,
             commands,
             state,
         };
@@ -715,4 +721,228 @@ async fn inspect_shows_and_hides_the_detail() {
     h.until("closed", |s| s.detail.is_none()).await;
     h.send(Command::Inspect(Some("b".into()))).await;
     h.until("not found", |s| s.toasts.len() == 1).await;
+}
+
+/// `web` runs, `job` has exited and `db` is paused in project `shop`; `solo` runs outside of it.
+fn shop() -> Vec<ContainerSummary> {
+    let member = |id, status| ContainerSummary {
+        status,
+        compose_project: Some("shop".into()),
+        ..container(id)
+    };
+    vec![
+        member("db", ContainerStatus::Paused),
+        member("job", ContainerStatus::Exited),
+        container("solo"),
+        member("web", ContainerStatus::Running),
+    ]
+}
+
+async fn project(start: bool) -> (Harness, Arc<MockDocker>) {
+    let (mut h, docker) = Harness::running();
+    *docker.containers.lock().unwrap() = Ok(shop());
+    h.until_containers(&["db", "job", "solo", "web"]).await;
+    let name = "shop".into();
+    h.send(Command::Project { name, start }).await;
+    (h, docker)
+}
+
+fn sorted_actions(docker: &MockDocker) -> Vec<(String, ContainerAction)> {
+    let mut actions = docker.actions.lock().unwrap().clone();
+    actions.sort_by(|a, b| a.0.cmp(&b.0));
+    actions
+}
+
+#[tokio::test]
+async fn project_stop_only_stops_running() {
+    let (mut h, docker) = project(false).await;
+    h.stays("without errors", |s| s.toasts.is_empty()).await;
+    let stop = |id: &str| (id.to_string(), ContainerAction::Stop);
+    assert_eq!(sorted_actions(&docker), [stop("db"), stop("web")]);
+}
+
+#[tokio::test]
+async fn project_start_only_starts_stopped() {
+    let (mut h, docker) = project(true).await;
+    h.stays("without errors", |s| s.toasts.is_empty()).await;
+    let expected = [
+        ("db".to_string(), ContainerAction::Unpause),
+        ("job".to_string(), ContainerAction::Start),
+    ];
+    assert_eq!(sorted_actions(&docker), expected);
+}
+
+#[tokio::test]
+async fn project_action_skips_busy_containers() {
+    let (mut h, docker) = Harness::running();
+    *docker.containers.lock().unwrap() = Ok(shop());
+    *docker.action_delay.lock().unwrap() = SLOW;
+    h.until_containers(&["db", "job", "solo", "web"]).await;
+    let (id, action) = ("web".into(), ContainerAction::Restart);
+    h.send(Command::Container { id, action }).await;
+    for _ in 0..2 {
+        let (name, start) = ("shop".into(), false);
+        h.send(Command::Project { name, start }).await;
+    }
+    h.until("busy", |s| s.busy.len() == 2).await;
+    h.until("idle", |s| s.busy.is_empty()).await;
+    let expected = [
+        ("db".to_string(), ContainerAction::Stop),
+        ("web".to_string(), ContainerAction::Restart),
+    ];
+    assert_eq!(sorted_actions(&docker), expected);
+}
+
+#[tokio::test]
+async fn port_conflict_toast() {
+    let (mut h, docker) = Harness::running();
+    h.until_containers(&["a", "b"]).await;
+    *docker.action_result.lock().unwrap() = Err(DomainError::PortConflict { port: 5432 });
+    let (id, action) = ("a".into(), ContainerAction::Start);
+    h.send(Command::Container { id, action }).await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert_eq!(state.toasts[0].message, "Host port 5432 is already in use.");
+    assert!(state.toasts[0].is_error);
+}
+
+fn volume(name: &str) -> VolumeSummary {
+    VolumeSummary {
+        name: name.into(),
+        driver: "local".into(),
+        size: None,
+        in_use: false,
+    }
+}
+
+fn volumes(state: &AppState) -> Vec<&str> {
+    let volumes = state.system.iter().flat_map(|s| &s.volumes);
+    volumes.map(|v| v.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn system_loads_on_demand_only() {
+    let (mut h, docker) = Harness::running();
+    *docker.volumes.lock().unwrap() = Ok(vec![volume("z"), volume("data")]);
+    *docker.volumes_delay.lock().unwrap() = SLOW;
+    h.until_containers(&["a", "b"]).await;
+    h.stays("not loaded", |s| s.system.is_none() && !s.system_loading)
+        .await;
+    h.send(Command::LoadSystem).await;
+    h.until("loading", |s| s.system_loading).await;
+    tokio::time::sleep(SLOW / 4).await;
+    h.send(Command::LoadSystem).await;
+    let state = h.until("loaded", |s| !s.system_loading).await;
+    assert_eq!(volumes(&state), ["data", "z"]);
+    h.stays("loaded", |s| s.system.is_some()).await;
+    assert_eq!(*docker.volume_lists.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn system_shows_volumes_without_disk_usage() {
+    let (mut h, docker) = Harness::running();
+    *docker.volumes.lock().unwrap() = Ok(vec![volume("data")]);
+    *docker.usage.lock().unwrap() = Err(command_error("df broke"));
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::LoadSystem).await;
+    let state = h.until("loaded", |s| s.system.is_some()).await;
+    assert_eq!(volumes(&state), ["data"]);
+    assert_eq!(state.system.as_ref().unwrap().usage, None);
+    assert_eq!(state.toasts[0].message, "df broke");
+}
+
+#[tokio::test]
+async fn failed_system_load_ends_with_a_toast() {
+    let (mut h, docker) = Harness::running();
+    *docker.volumes.lock().unwrap() = Err(command_error("no volumes"));
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::LoadSystem).await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert_eq!(state.toasts[0].message, "no volumes");
+    assert!(!state.system_loading && state.system.is_none());
+}
+
+#[tokio::test]
+async fn losing_docker_ends_the_system_load() {
+    let (mut h, docker) = Harness::running();
+    *docker.volumes_delay.lock().unwrap() = Duration::from_secs(3600);
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::LoadSystem).await;
+    h.until("loading", |s| s.system_loading).await;
+    *docker.containers.lock().unwrap() = unreachable();
+    let state = h.until("stopped", |s| s.vm == VmStatus::Stopped).await;
+    assert!(!state.system_loading);
+}
+
+#[tokio::test]
+async fn prune_refreshes_system() {
+    let (mut h, docker) = Harness::running();
+    *docker.volumes.lock().unwrap() = Ok(vec![volume("data"), volume("old")]);
+    *docker.prune_result.lock().unwrap() = Ok(1_500_000);
+    *docker.prune_delay.lock().unwrap() = SLOW;
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::LoadSystem).await;
+    h.until("loaded", |s| volumes(s) == ["data", "old"]).await;
+    // The second one stands for a double click.
+    h.send(Command::Prune(PruneKind::Volumes)).await;
+    h.send(Command::Prune(PruneKind::Volumes)).await;
+    h.until("pruning", |s| s.pruning == Some(PruneKind::Volumes))
+        .await;
+    *docker.volumes.lock().unwrap() = Ok(vec![volume("data")]);
+    *docker.usage.lock().unwrap() = Ok(DiskUsage {
+        images: 1,
+        containers: 2,
+        volumes: 3,
+    });
+    let state = h.until("refreshed", |s| volumes(s) == ["data"]).await;
+    let usage = state.system.as_ref().unwrap().usage.as_ref();
+    assert_eq!(usage.map(DiskUsage::total), Some(6));
+    assert_eq!(state.pruning, None);
+    assert_eq!(state.toasts.len(), 1);
+    assert!(!state.toasts[0].is_error);
+    let message = &state.toasts[0].message;
+    assert_eq!(message, "Unused volumes pruned, 1.5 MB reclaimed.");
+    assert_eq!(*docker.prunes.lock().unwrap(), [PruneKind::Volumes]);
+}
+
+#[tokio::test]
+async fn failed_prune_becomes_toast() {
+    let (mut h, docker) = Harness::running();
+    *docker.prune_result.lock().unwrap() = Err(command_error("prune is already running"));
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::Prune(PruneKind::Images)).await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert!(state.toasts[0].is_error);
+    assert_eq!(state.pruning, None);
+}
+
+#[tokio::test]
+async fn shell_opens_in_the_chosen_terminal() {
+    let (mut h, _) = Harness::running();
+    h.until("terminals", |s| s.terminals.len() == 2).await;
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::SetTerminal(Terminal::Ghostty)).await;
+    h.until("chosen", |s| s.terminal == Terminal::Ghostty).await;
+    *h.terminal.open_result.lock().unwrap() = Err(command_error("not allowed"));
+    h.send(Command::OpenShell("gone".into())).await;
+    h.send(Command::OpenShell("a".into())).await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert_eq!(state.toasts[0].message, "not allowed");
+    // The mock socket is the profile name.
+    let expected = (Terminal::Ghostty, "default".into(), "a".to_string());
+    assert_eq!(*h.terminal.opened.lock().unwrap(), [expected]);
+    assert_eq!(*h.terminal.chosen.lock().unwrap(), Terminal::Ghostty);
+}
+
+#[tokio::test]
+async fn saved_terminal_is_loaded() {
+    let terminal = Arc::new(MockTerminal::default());
+    *terminal.chosen.lock().unwrap() = Terminal::Ghostty;
+    let mut handle = spawn(Deps {
+        colima: MockColima::new(Ok(Vec::new())),
+        docker: Arc::new(MockConnector::default()),
+        terminal,
+    });
+    let loaded = handle.state.wait_for(|s| s.terminal == Terminal::Ghostty);
+    let result = tokio::time::timeout(Duration::from_secs(20), loaded).await;
+    assert!(result.is_ok_and(|r| r.is_ok()));
 }

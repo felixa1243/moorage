@@ -17,7 +17,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
-use services::Command;
+use services::{Command, Row, project_action, rows};
 
 use super::root::{RootView, empty_state};
 use crate::{format, theme::container_color};
@@ -43,13 +43,25 @@ impl RootView {
             .h_8()
             .text_xs()
             .text_color(cx.theme().muted_foreground);
+        let rows = rows(&containers, &visible, &self.collapsed);
         let rows = uniform_list(
             "containers",
-            visible.len(),
+            rows.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                let rows = visible[range].iter();
-                rows.map(|&i| this.container_row(&containers[i], now, cx))
-                    .collect()
+                let rows = rows[range].iter();
+                rows.map(|row| match row {
+                    Row::Project {
+                        name,
+                        running,
+                        total,
+                        collapsed,
+                    } => {
+                        let count = format!("{running}/{total} running");
+                        this.project_row(name, count, *collapsed, cx)
+                    }
+                    Row::Container(i) => this.container_row(&containers[*i], now, cx),
+                })
+                .collect()
             }),
         );
         v_flex()
@@ -64,6 +76,93 @@ impl RootView {
                     .child(rows.track_scroll(&self.list_scroll).size_full())
                     .vertical_scrollbar(&self.list_scroll),
             )
+            .into_any_element()
+    }
+
+    fn project_row(
+        &self,
+        name: &str,
+        count: String,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let members = || {
+            let containers = self.state.containers.iter();
+            containers.filter(|c| c.compose_project.as_deref() == Some(name))
+        };
+        let busy = members().any(|c| self.state.busy.contains(&c.id));
+        let button = |label: &'static str, icon, start, cx: &mut Context<Self>| {
+            let idle = !members().any(|c| {
+                !self.state.busy.contains(&c.id) && project_action(&c.status, start).is_some()
+            });
+            let project = name.to_string();
+            Button::new(label)
+                .label(label)
+                .icon(icon)
+                .small()
+                .ghost()
+                .disabled(idle)
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+                    // As in `action_button`.
+                    if event.click_count() > 1 {
+                        return;
+                    }
+                    this.backend.send(Command::Project {
+                        name: project.clone(),
+                        start,
+                    });
+                }))
+        };
+        let project = name.to_string();
+        let (icon, tooltip) = if collapsed {
+            (IconName::ChevronRight, "Expand")
+        } else {
+            (IconName::ChevronDown, "Collapse")
+        };
+        h_flex()
+            .id(SharedString::from(format!("project {name}")))
+            .w_full()
+            .h(px(44.))
+            .px_4()
+            .gap_2()
+            .text_sm()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.5))
+            .child(
+                Button::new("toggle")
+                    .icon(icon)
+                    .tooltip(tooltip)
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        // As in `action_button`.
+                        if event.click_count() > 1 {
+                            return;
+                        }
+                        if !this.collapsed.remove(&project) {
+                            this.collapsed.insert(project.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_semibold()
+                    .child(name.to_string()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(count),
+            )
+            .when(busy, |this| this.child(Spinner::new().xsmall()))
+            .child(div().flex_1())
+            .child(button("Start all", IconName::Play, true, cx))
+            .child(button("Stop all", IconName::Square, false, cx))
             .into_any_element()
     }
 
@@ -91,6 +190,16 @@ impl RootView {
                     .into_iter()
                     .map(|action| action_button(action, container, cx).disabled(busy)),
             )
+            .child(
+                panel_button(
+                    "Shell",
+                    IconName::SquareTerminal,
+                    Command::OpenShell,
+                    container,
+                    cx,
+                )
+                .disabled(container.status != ContainerStatus::Running),
+            )
             .child(panel_button(
                 "Logs",
                 IconName::Logs,
@@ -106,7 +215,11 @@ impl RootView {
                 cx,
             ));
         columns(
-            div().truncate().font_medium().child(container.name.clone()),
+            div()
+                .when(container.compose_project.is_some(), |this| this.pl_8())
+                .truncate()
+                .font_medium()
+                .child(container.name.clone()),
             div()
                 .truncate()
                 .text_color(cx.theme().muted_foreground)
@@ -146,7 +259,7 @@ fn columns(
         .child(div().flex_none().w(px(104.)).child(status))
         .child(div().flex_none().w(px(168.)).child(ports))
         .child(div().flex_none().w(px(64.)).child(created))
-        .child(div().flex_none().w(px(164.)).child(actions))
+        .child(div().flex_none().w(px(192.)).child(actions))
 }
 
 fn ports(ports: &[PortMapping], cx: &App) -> impl IntoElement {

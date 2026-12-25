@@ -137,18 +137,28 @@ pub enum ContainerAction {
     Remove { force: bool },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PruneKind {
     Containers,
     Images,
     Volumes,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Terminal {
     TerminalApp,
     ITerm2,
     Ghostty,
+}
+
+impl Terminal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TerminalApp => "Terminal",
+            Self::ITerm2 => "iTerm2",
+            Self::Ghostty => "Ghostty",
+        }
+    }
 }
 
 #[cfg(test)]

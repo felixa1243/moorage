@@ -5,15 +5,19 @@ use std::time::Duration;
 
 use domain::{
     ColimaProfile, ColimaRepository, ContainerAction, ContainerDetail, ContainerSummary,
-    DockerConnector, DomainError, LogStream, Result, TerminalLauncher, VmAction, VmStatus,
+    DockerConnector, DomainError, LogStream, PruneKind, Result, Terminal, TerminalLauncher,
+    VmAction, VmStatus,
 };
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use crate::logs::{LOG_CAP, LOG_TAIL, LogBatch, next_batch};
 use crate::vm::join_error;
-use crate::{AppState, ContainerService, LogBuffer, LogView, Toast, VmService};
+use crate::{
+    AppState, ContainerService, LogBuffer, LogView, SystemService, SystemSnapshot, Toast,
+    VmService, format_bytes, project_action,
+};
 
 const MAX_TOASTS: usize = 3;
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -27,6 +31,11 @@ pub enum Command {
         id: String,
         action: ContainerAction,
     },
+    /// Starts or stops the containers of a Compose project that need it.
+    Project {
+        name: String,
+        start: bool,
+    },
     DismissToast(u64),
     /// By container id. Replaces the open log.
     OpenLogs(String),
@@ -34,6 +43,13 @@ pub enum Command {
     ClearLogs,
     /// By container id; `None` closes the detail.
     Inspect(Option<String>),
+    /// Slow. Ignored while a load is in progress.
+    LoadSystem,
+    /// Deletes for good: send it only after the user confirmed.
+    Prune(PruneKind),
+    /// By container id.
+    OpenShell(String),
+    SetTerminal(Terminal),
 }
 
 pub struct Deps {
@@ -109,10 +125,12 @@ pub async fn run(
     let mut backend = Backend {
         vm: VmService::new(deps.colima),
         connector: deps.docker,
+        terminal: deps.terminal,
         ready_timeout: timing.ready_timeout,
         docker_timeout: timing.docker_timeout,
         state: AppState::default(),
         containers: None,
+        system: None,
         unreachable: false,
         docker_error: None,
         profiles_error: None,
@@ -124,7 +142,13 @@ pub async fn run(
         log_buffer: LogBuffer::new(LOG_CAP),
         log_task: JoinSet::new(),
         inspect_task: JoinSet::new(),
+        system_task: JoinSet::new(),
     };
+    let terminal = backend.terminal.clone();
+    backend.tasks.spawn(async move {
+        let load = move || Ok((terminal.available(), terminal.chosen()));
+        Event::Terminals(blocking(load).await)
+    });
     loop {
         // The first `vm_check` tick is immediate: that is the check on launch.
         tokio::select! {
@@ -137,6 +161,7 @@ pub async fn run(
             Some(Ok(event)) = backend.docker_task.join_next() => backend.event(event),
             Some(Ok(event)) = backend.log_task.join_next() => backend.event(event),
             Some(Ok(event)) = backend.inspect_task.join_next() => backend.event(event),
+            Some(Ok(event)) = backend.system_task.join_next() => backend.event(event),
             _ = poll.tick(), if backend.containers.is_some() || backend.unreachable => {
                 if !backend.docker_task.is_empty() {
                     // Still busy with the previous one.
@@ -165,7 +190,7 @@ pub async fn run(
 
 enum Event {
     Profiles(Result<Vec<ColimaProfile>>),
-    Connected(Result<(ContainerService, Vec<ContainerSummary>)>),
+    Connected(Result<(ContainerService, SystemService, Vec<ContainerSummary>)>),
     Containers(Result<Vec<ContainerSummary>>),
     ContainerDone {
         id: String,
@@ -181,16 +206,24 @@ enum Event {
     ToastExpired(u64),
     Logs(LogBatch),
     Inspected(Result<ContainerDetail>),
+    System(Result<(SystemSnapshot, Option<DomainError>)>),
+    Pruned(PruneKind, Result<u64>),
+    Terminals(Result<(Vec<Terminal>, Terminal)>),
+    /// Of opening a shell or saving the terminal choice.
+    TerminalDone(Result<()>),
 }
 
 struct Backend {
     vm: VmService,
     connector: Arc<dyn DockerConnector>,
+    terminal: Arc<dyn TerminalLauncher>,
     ready_timeout: Duration,
     docker_timeout: Duration,
     state: AppState,
     /// `Some` while connected to the selected profile.
     containers: Option<ContainerService>,
+    /// Likewise.
+    system: Option<SystemService>,
     /// Docker of the selected profile did not answer; shown as `Stopped` until it does.
     unreachable: bool,
     /// The last background errors, so one that repeats on every check is not shown again.
@@ -211,6 +244,8 @@ struct Backend {
     log_task: JoinSet<Event>,
     /// The inspection in flight. Replaced likewise.
     inspect_task: JoinSet<Event>,
+    /// The system load in flight. Replaced likewise.
+    system_task: JoinSet<Event>,
 }
 
 impl Backend {
@@ -229,17 +264,14 @@ impl Backend {
                 }
             }
             Command::Vm(action) => self.vm_action(action),
-            Command::Container { id, action } => {
-                let Some(containers) = self.containers.clone() else {
-                    return;
-                };
-                if self.state.busy.insert(id.clone()) {
-                    self.tasks.spawn(async move {
-                        let target = id.clone();
-                        let act = async move { containers.act(&target, action).await };
-                        let result = catch_panic(act).await;
-                        Event::ContainerDone { id, result }
-                    });
+            Command::Container { id, action } => self.container_action(id, action),
+            Command::Project { name, start } => {
+                for container in self.state.containers.clone().iter() {
+                    if container.compose_project.as_ref() == Some(&name)
+                        && let Some(action) = project_action(&container.status, start)
+                    {
+                        self.container_action(container.id.clone(), action);
+                    }
                 }
             }
             Command::DismissToast(id) => self.state.toasts.retain(|t| t.id != id),
@@ -259,14 +291,40 @@ impl Backend {
                     _ => self.state.detail = None,
                 }
             }
+            Command::LoadSystem => {
+                if !self.state.system_loading {
+                    self.load_system();
+                }
+            }
+            Command::Prune(kind) => {
+                let Some(system) = self.system.clone() else {
+                    return;
+                };
+                if self.state.pruning.is_none() {
+                    self.state.pruning = Some(kind);
+                    self.tasks.spawn(async move {
+                        let prune = async move { system.prune(kind).await };
+                        Event::Pruned(kind, catch_panic(prune).await)
+                    });
+                }
+            }
+            Command::OpenShell(id) => self.open_shell(id),
+            Command::SetTerminal(choice) => {
+                self.state.terminal = choice;
+                let terminal = self.terminal.clone();
+                self.tasks.spawn(async move {
+                    Event::TerminalDone(blocking(move || terminal.choose(choice)).await)
+                });
+            }
         }
     }
 
     fn event(&mut self, event: Event) {
         match event {
             Event::Profiles(profiles) => self.apply_profiles(profiles),
-            Event::Connected(Ok((service, containers))) => {
+            Event::Connected(Ok((service, system, containers))) => {
                 self.containers = Some(service);
+                self.system = Some(system);
                 self.unreachable = false;
                 self.docker_error = None;
                 self.state.containers = Arc::new(containers);
@@ -340,7 +398,86 @@ impl Backend {
                 self.state.detail = None;
                 self.error_toast(error);
             }
+            Event::System(result) => {
+                self.state.system_loading = false;
+                let error = match result {
+                    Ok((snapshot, error)) => {
+                        self.state.system = Some(Arc::new(snapshot));
+                        error
+                    }
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = error {
+                    self.error_toast(error);
+                }
+            }
+            Event::Pruned(kind, result) => {
+                self.state.pruning = None;
+                match result {
+                    Ok(reclaimed) => {
+                        let what = match kind {
+                            PruneKind::Containers => "Stopped containers",
+                            PruneKind::Images => "Dangling images",
+                            PruneKind::Volumes => "Unused volumes",
+                        };
+                        let reclaimed = format_bytes(reclaimed);
+                        self.toast(format!("{what} pruned, {reclaimed} reclaimed."), false);
+                    }
+                    Err(error) => self.error_toast(error),
+                }
+                // Replaces a load from before the prune.
+                self.load_system();
+                self.refresh_containers();
+            }
+            Event::Terminals(Ok((available, chosen))) => {
+                self.state.terminals = available;
+                self.state.terminal = chosen;
+            }
+            Event::TerminalDone(Ok(())) => {}
+            Event::Terminals(Err(error)) | Event::TerminalDone(Err(error)) => {
+                self.error_toast(error);
+            }
         }
+    }
+
+    /// Ignored while the container is busy.
+    fn container_action(&mut self, id: String, action: ContainerAction) {
+        let Some(containers) = self.containers.clone() else {
+            return;
+        };
+        if self.state.busy.insert(id.clone()) {
+            self.tasks.spawn(async move {
+                let target = id.clone();
+                let act = async move { containers.act(&target, action).await };
+                let result = catch_panic(act).await;
+                Event::ContainerDone { id, result }
+            });
+        }
+    }
+
+    fn load_system(&mut self) {
+        if let Some(system) = self.system.clone() {
+            self.state.system_loading = true;
+            self.system_task = JoinSet::new();
+            self.system_task
+                .spawn(async move { Event::System(system.load().await) });
+        }
+    }
+
+    fn open_shell(&mut self, id: String) {
+        let mut profiles = self.state.profiles.iter();
+        let profile = profiles.find(|p| p.name == self.state.selected);
+        let Some(socket) = profile.map(|p| p.socket_path.clone()) else {
+            return;
+        };
+        if !self.state.containers.iter().any(|c| c.id == id) {
+            return;
+        }
+        let (terminal, choice) = (self.terminal.clone(), self.state.terminal);
+        self.tasks.spawn(async move {
+            let open = move || terminal.open_shell(choice, &socket, &id);
+            Event::TerminalDone(blocking(open).await)
+        });
     }
 
     fn open_logs(&mut self, id: String) {
@@ -513,13 +650,16 @@ impl Backend {
     /// Drops everything that belongs to the current connection, including results on their way.
     fn disconnect(&mut self) {
         self.containers = None;
+        self.system = None;
         self.docker_task = JoinSet::new();
         self.inspect_task = JoinSet::new();
+        self.system_task = JoinSet::new();
         self.close_logs();
         self.state.containers = Arc::default();
         self.state.containers_loaded = false;
         self.state.detail = None;
         self.state.system = None;
+        self.state.system_loading = false;
     }
 
     fn set_status(&mut self, name: &str, status: VmStatus) {
@@ -530,16 +670,19 @@ impl Backend {
     }
 
     fn error_toast(&mut self, error: DomainError) {
+        self.toast(error.to_string(), true);
+    }
+
+    fn toast(&mut self, message: String, is_error: bool) {
         let id = self.next_toast;
         self.next_toast += 1;
-        let message = error.to_string();
         let toasts = &mut self.state.toasts;
-        // A repeated error replaces its older toast.
+        // A repeated message replaces its older toast.
         toasts.retain(|t| t.message != message);
         toasts.push(Toast {
             id,
             message,
-            is_error: true,
+            is_error,
         });
         if toasts.len() > MAX_TOASTS {
             toasts.remove(0);
@@ -559,21 +702,29 @@ async fn or_unreachable<T>(limit: Duration, work: impl Future<Output = Result<T>
 }
 
 /// Turns a panic into an error, so the caller still reports that the work is over.
-async fn catch_panic(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+async fn catch_panic<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
     tokio::spawn(work)
         .await
         .unwrap_or_else(|error| Err(join_error(error)))
 }
 
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    spawn_blocking(work).await.map_err(join_error)?
+}
+
 async fn connect(
     connector: &dyn DockerConnector,
     socket: &Path,
-) -> Result<(ContainerService, Vec<ContainerSummary>)> {
+) -> Result<(ContainerService, SystemService, Vec<ContainerSummary>)> {
     let docker = connector.connect(socket)?;
     docker.ping().await?;
-    let service = ContainerService::new(docker);
+    let service = ContainerService::new(docker.clone());
     let containers = service.list().await?;
-    Ok((service, containers))
+    Ok((service, SystemService::new(docker), containers))
 }
 
 /// Returns once Docker answers; the caller sets the time limit.
