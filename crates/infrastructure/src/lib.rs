@@ -1,4 +1,6 @@
 pub mod colima_cli;
+pub mod docker;
+pub mod mapping;
 pub mod paths;
 
 #[cfg(test)]

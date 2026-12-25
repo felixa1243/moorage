@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+bollard.workspace = true
 domain = { path = "../domain" }
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
