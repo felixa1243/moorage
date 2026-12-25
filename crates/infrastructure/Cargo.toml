@@ -1,0 +1,9 @@
+[package]
+name = "infrastructure"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+serde.workspace = true
+serde_json.workspace = true
