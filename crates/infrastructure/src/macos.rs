@@ -102,6 +102,13 @@ mod tests {
 
         // The app quit and left its socket file behind.
         drop(quit);
+        // A process that another test starts meanwhile holds a copy of the listener until it execs.
+        let Endpoint::Unix(socket) = &orbstack.endpoint else {
+            panic!("{orbstack:?}")
+        };
+        while UnixStream::connect(socket).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(engines.list_engines(), Ok(vec![desktop.clone()]));
 
         // Without a profile, the first one can still be created.
@@ -116,9 +123,6 @@ mod tests {
         assert_eq!(engines.list_engines(), Ok(vec![default, desktop]));
 
         // Colima comes first, and its profile wins a shared name.
-        let Endpoint::Unix(socket) = &orbstack.endpoint else {
-            panic!("{orbstack:?}")
-        };
         std::fs::remove_file(socket).unwrap();
         let _orbstack = listen(&orbstack);
         let script = r#"#!/bin/sh

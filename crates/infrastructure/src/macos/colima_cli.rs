@@ -240,13 +240,20 @@ mod tests {
     fn run_does_not_wait_for_daemons() {
         let dir = temp_dir("run_does_not_wait_for_daemons");
         // The backgrounded sleep inherits stdout and stderr, like a daemon from `colima start`.
-        let cli = fake(&dir, "sleep 5 &\necho 'boom' >&2\nexit 1");
-        let started = std::time::Instant::now();
+        let pid = dir.join("pid");
+        let script = format!(
+            "sleep 60 &\necho $! > '{}'\necho 'boom' >&2\nexit 1",
+            pid.display()
+        );
+        let cli = fake(&dir, &script);
         assert_eq!(
             cli.run("default", VmAction::Start),
             Err(DomainError::Command("boom".into()))
         );
-        assert!(started.elapsed().as_secs() < 4, "{:?}", started.elapsed());
+        // Not timed: a loaded machine can take long to run a script. `kill` fails if it is gone.
+        let pid = fs::read_to_string(pid).unwrap();
+        let killed = Command::new("kill").arg(pid.trim()).status().unwrap();
+        assert!(killed.success(), "waited for the daemon to end");
     }
 
     #[test]
