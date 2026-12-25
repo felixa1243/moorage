@@ -150,6 +150,43 @@ async fn first_profile_is_selected_without_default() {
 }
 
 #[tokio::test]
+async fn selects_running_engine_without_default() {
+    let (mut h, docker) = Harness::new(Ok(vec![
+        profile("old", VmStatus::Stopped),
+        profile("work", VmStatus::Running),
+    ]));
+    h.connector.add("work", &docker);
+    let state = h.until("checked", |s| s.profiles_checked).await;
+    assert_eq!(state.selected, "work");
+    h.until_containers(&["a", "b"]).await;
+}
+
+#[tokio::test]
+async fn connect_only_engine_ignores_vm_commands() {
+    let external = Engine {
+        controllable: false,
+        ..profile("orbstack", VmStatus::Running)
+    };
+    let (mut h, docker) = Harness::new(Ok(vec![external]));
+    h.connector.add("orbstack", &docker);
+    h.until_containers(&["a", "b"]).await;
+    let actions = [VmAction::Start, VmAction::Stop, VmAction::Restart];
+    for action in actions.clone() {
+        h.send(Command::Vm(action)).await;
+    }
+    h.stays("running", |s| s.vm == VmStatus::Running).await;
+    // Its app quit: the name must not reach an adapter that would create such an engine.
+    *docker.containers.lock().unwrap() = unreachable();
+    *h.engines.profiles.lock().unwrap() = Err(DomainError::EngineNotFound);
+    h.until("not found", |s| s.vm == VmStatus::NotFound).await;
+    for action in actions {
+        h.send(Command::Vm(action)).await;
+    }
+    h.stays("not found", |s| s.vm == VmStatus::NotFound).await;
+    assert!(h.engines.runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn start_goes_starting_then_running_with_containers() {
     let (mut h, docker) = Harness::stopped();
     *h.engines.run_delay.lock().unwrap() = SLOW;

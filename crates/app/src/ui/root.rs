@@ -25,6 +25,15 @@ use services::{AppState, BackendHandle, Command};
 use super::{inspector::InspectorTab, logs::LogPanel};
 use crate::theme::vm_color;
 
+#[cfg(target_os = "macos")]
+const INSTALL_HINT: &str = "Install Colima with “brew install colima docker” or “sudo port install \
+     colima docker”, or open Docker Desktop or OrbStack. Then press Refresh.";
+#[cfg(target_os = "linux")]
+const INSTALL_HINT: &str = "Install Docker Engine, then press Refresh.";
+#[cfg(windows)]
+const INSTALL_HINT: &str = "Install Docker Engine inside a WSL 2 distribution, or open Docker \
+     Desktop. Then press Refresh.";
+
 /// How often container ages are redrawn.
 const AGE_REFRESH: Duration = Duration::from_secs(30);
 
@@ -207,15 +216,15 @@ impl RootView {
         Sidebar::new("sidebar")
             .collapsible(SidebarCollapsible::None)
             .w(px(210.))
-            .child(SidebarGroup::new("Colima").child(sections))
+            .child(SidebarGroup::new("Docker").child(sections))
             .when(!self.state.profiles.is_empty(), |sidebar| {
-                sidebar.child(SidebarGroup::new("Profiles").child(profiles))
+                sidebar.child(SidebarGroup::new("Engines").child(profiles))
             })
     }
 
-    /// Unlike `state.vm`, which says Stopped while Docker is unreachable: that VM can still be
+    /// Unlike `state.vm`, which says Stopped while Docker is unreachable: that engine can still be
     /// stopped.
-    fn colima_running(&self) -> bool {
+    fn engine_running(&self) -> bool {
         let mut profiles = self.state.profiles.iter();
         profiles.any(|p| p.name == self.state.selected && p.status == VmStatus::Running)
     }
@@ -229,7 +238,8 @@ impl RootView {
         } else {
             "Checking"
         };
-        let running = self.colima_running();
+        let controllable = state.controllable();
+        let can_stop = controllable && self.engine_running();
         let color = vm_color(vm, cx);
         h_flex()
             .flex_none()
@@ -249,19 +259,19 @@ impl RootView {
                 Self::command_button("start", "Start", || Command::Vm(VmAction::Start), cx)
                     .icon(IconName::Play)
                     .small()
-                    .disabled(!state.profiles_checked || *vm != VmStatus::Stopped),
+                    .disabled(!controllable || !state.profiles_checked || *vm != VmStatus::Stopped),
             )
             .child(
                 Self::command_button("stop", "Stop", || Command::Vm(VmAction::Stop), cx)
                     .icon(IconName::Square)
                     .small()
-                    .disabled(!running),
+                    .disabled(!can_stop),
             )
             .child(
                 Self::command_button("restart", "Restart", || Command::Vm(VmAction::Restart), cx)
                     .icon(IconName::RotateCw)
                     .small()
-                    .disabled(!running),
+                    .disabled(!can_stop),
             )
             .child(div().w_px().h_4().mx_1().bg(cx.theme().border))
             .child(
@@ -279,7 +289,8 @@ impl RootView {
 
     fn content(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.state.profiles_checked {
-            return empty_state("Checking Colima", "Looking for profiles.").into_any_element();
+            return empty_state("Checking engines", "Looking for Docker on this computer.")
+                .into_any_element();
         }
         match self.state.vm {
             VmStatus::Running if self.section == Section::System => self.system_section(cx),
@@ -302,10 +313,16 @@ impl RootView {
                 .child(self.container_list(cx))
                 .children(self.panels(cx))
                 .into_any_element(),
-            VmStatus::Stopped if self.colima_running() => empty_state(
+            VmStatus::Stopped if !self.state.controllable() => empty_state(
                 "Docker is not responding",
-                "Colima is running, but its Docker does not answer. Still trying. If this lasts, \
-                 restart the virtual machine.",
+                "Another app runs this engine, and its Docker does not answer. Still trying. \
+                 If this lasts, restart it in that app.",
+            )
+            .into_any_element(),
+            VmStatus::Stopped if self.engine_running() => empty_state(
+                "Docker is not responding",
+                "The engine is running, but its Docker does not answer. Still trying. If this lasts, \
+                 restart it.",
             )
             .content(
                 EmptyContent::new().child(
@@ -321,8 +338,8 @@ impl RootView {
             )
             .into_any_element(),
             VmStatus::Stopped => empty_state(
-                "Colima is stopped",
-                "Start the virtual machine to see its containers, images and volumes.",
+                "The engine is stopped",
+                "Start it to see its containers, images and volumes.",
             )
             .content(
                 EmptyContent::new().child(
@@ -338,16 +355,15 @@ impl RootView {
             )
             .into_any_element(),
             VmStatus::NotFound => empty_state(
-                "Colima Stopped / Not Found",
-                "Install it with “brew install colima docker” or “sudo port install colima docker”, \
-                 then press Refresh.",
+                "No Docker engine found",
+                INSTALL_HINT,
             )
             .into_any_element(),
             VmStatus::Starting => {
-                empty_state("Colima is starting", "This can take a minute.").into_any_element()
+                empty_state("The engine is starting", "This can take a minute.").into_any_element()
             }
             VmStatus::Stopping => {
-                empty_state("Colima is stopping", "This can take a minute.").into_any_element()
+                empty_state("The engine is stopping", "This can take a minute.").into_any_element()
             }
         }
     }

@@ -49,6 +49,15 @@ pub struct AppState {
     pub terminal: Terminal,
 }
 
+impl AppState {
+    /// Whether the selected engine may be started and stopped here. An unlisted `default` may be:
+    /// its first start creates it.
+    pub fn controllable(&self) -> bool {
+        let engine = self.profiles.iter().find(|p| p.name == self.selected);
+        engine.map_or(self.selected == "default", |e| e.controllable)
+    }
+}
+
 impl Default for AppState {
     fn default() -> Self {
         Self {

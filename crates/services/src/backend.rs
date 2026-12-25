@@ -553,7 +553,7 @@ impl Backend {
 
     fn vm_action(&mut self, action: VmAction) {
         let profile = self.state.selected.clone();
-        if self.vm_ops.contains_key(&profile) {
+        if self.vm_ops.contains_key(&profile) || !self.state.controllable() {
             return;
         }
         let stop = action == VmAction::Stop;
@@ -620,7 +620,9 @@ impl Backend {
                     && !self.vm_ops.contains_key(selected);
                 if gone {
                     let default = profiles.iter().find(|p| p.name == "default");
-                    let name = default.or(profiles.first()).map(|p| p.name.clone());
+                    let running = profiles.iter().find(|p| p.status == VmStatus::Running);
+                    let best = default.or(running).or(profiles.first());
+                    let name = best.map(|p| p.name.clone());
                     self.select(name.unwrap_or_else(|| "default".into()));
                 }
                 self.state.profiles = profiles;
