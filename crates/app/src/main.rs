@@ -4,6 +4,7 @@ mod theme;
 mod ui;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
@@ -17,6 +18,7 @@ use ui::root::RootView;
 actions!(colimabar, [Quit]);
 
 fn main() {
+    let started = Instant::now();
     let backend = services::spawn(Deps {
         colima: Arc::new(ColimaCli::from_env()),
         docker: Arc::new(BollardConnector),
@@ -49,8 +51,17 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            let window = cx.open_window(options, |window, cx| {
+            let window = cx.open_window(options, move |window, cx| {
                 theme::init(window, cx);
+                if std::env::var_os("COLIMABAR_TRACE").is_some() {
+                    // A callback runs before its frame is drawn: the second one follows the
+                    // first presented frame.
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |_, _| {
+                            eprintln!("first frame: {} ms", started.elapsed().as_millis());
+                        });
+                    });
+                }
                 let view = cx.new(|cx| RootView::new(backend, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             });
