@@ -35,6 +35,10 @@ pub trait EngineRepository: Send + Sync {
     /// `EngineNotFound` when there is none and none can be started.
     fn list_engines(&self) -> Result<Vec<Engine>>;
     fn run(&self, name: &str, action: VmAction) -> Result<()>;
+    /// Whether starting `default` creates it when it is not listed.
+    fn creates_default(&self) -> bool {
+        false
+    }
 }
 
 /// Blocking.

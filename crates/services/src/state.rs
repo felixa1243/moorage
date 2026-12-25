@@ -28,6 +28,8 @@ pub struct AppState {
     /// False until the first profile check ends, even in an error. `vm` means nothing before that.
     pub profiles_checked: bool,
     pub selected: String,
+    /// See `EngineRepository::creates_default`.
+    pub creates_default: bool,
     /// Of the selected engine. `Stopped` when Docker is unreachable, even if `profiles`, which
     /// holds what the engine reports, still says `Running`.
     pub vm: VmStatus,
@@ -50,11 +52,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Whether the selected engine may be started and stopped here. An unlisted `default` may be:
-    /// its first start creates it.
+    /// Whether the selected engine may be started and stopped here. An unlisted `default` may be
+    /// where its first start creates it.
     pub fn controllable(&self) -> bool {
         let engine = self.profiles.iter().find(|p| p.name == self.selected);
-        engine.map_or(self.selected == "default", |e| e.controllable)
+        engine.map_or(self.creates_default && self.selected == "default", |e| {
+            e.controllable
+        })
     }
 }
 
@@ -64,6 +68,7 @@ impl Default for AppState {
             profiles: Vec::new(),
             profiles_checked: false,
             selected: "default".into(),
+            creates_default: false,
             vm: VmStatus::Stopped,
             containers: Arc::default(),
             containers_loaded: false,

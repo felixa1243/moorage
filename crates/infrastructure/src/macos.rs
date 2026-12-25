@@ -61,6 +61,10 @@ impl EngineRepository for MacEngines {
     fn run(&self, name: &str, action: VmAction) -> Result<()> {
         self.colima.run(name, action)
     }
+
+    fn creates_default(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

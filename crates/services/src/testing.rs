@@ -153,6 +153,7 @@ impl DockerConnector for MockConnector {
 /// A successful `run` updates the status of the engine.
 pub struct MockEngines {
     pub profiles: Mutex<Result<Vec<Engine>>>,
+    pub creates_default: Mutex<bool>,
     pub run_result: Mutex<Result<()>>,
     pub run_delay: Mutex<Duration>,
     pub runs: Mutex<Vec<(String, VmAction)>>,
@@ -162,6 +163,7 @@ impl MockEngines {
     pub fn new(profiles: Result<Vec<Engine>>) -> Arc<Self> {
         Arc::new(Self {
             profiles: Mutex::new(profiles),
+            creates_default: Mutex::new(true),
             run_result: Mutex::new(Ok(())),
             run_delay: Mutex::default(),
             runs: Mutex::default(),
@@ -172,6 +174,10 @@ impl MockEngines {
 impl EngineRepository for MockEngines {
     fn list_engines(&self) -> Result<Vec<Engine>> {
         self.profiles.lock().unwrap().clone()
+    }
+
+    fn creates_default(&self) -> bool {
+        *self.creates_default.lock().unwrap()
     }
 
     fn run(&self, name: &str, action: VmAction) -> Result<()> {

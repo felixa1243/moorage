@@ -236,6 +236,34 @@ async fn start_without_docker_times_out() {
 }
 
 #[tokio::test]
+async fn start_ends_when_docker_answers_with_an_error() {
+    let (mut h, docker) = Harness::stopped();
+    h.until("checked", |s| s.profiles_checked).await;
+    *docker.ping.lock().unwrap() = Err(DomainError::Docker("not in the docker group".into()));
+    h.send(Command::Vm(VmAction::Start)).await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert_eq!(state.toasts[0].message, "not in the docker group");
+    h.stays("running", |s| {
+        s.vm == VmStatus::Running && s.toasts.len() == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unlisted_default_starts_only_where_that_creates_it() {
+    for creates in [true, false] {
+        let (mut h, _) = Harness::new(Err(command_error("broken")));
+        *h.engines.creates_default.lock().unwrap() = creates;
+        // The backend asks once, when it starts.
+        h.until("checked", |s| s.profiles_checked).await;
+        assert_eq!(h.state.borrow().controllable(), creates);
+        h.send(Command::Vm(VmAction::Start)).await;
+        h.stays("published", |_| true).await;
+        assert_eq!(h.engines.runs.lock().unwrap().len(), usize::from(creates));
+    }
+}
+
+#[tokio::test]
 async fn failed_start_becomes_toast() {
     let (mut h, _) = Harness::stopped();
     *h.engines.run_result.lock().unwrap() = Err(command_error("no disk"));

@@ -125,13 +125,17 @@ pub async fn run(
     for timer in [&mut poll, &mut vm_check] {
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     }
+    let state_now = AppState {
+        creates_default: deps.engines.creates_default(),
+        ..AppState::default()
+    };
     let mut backend = Backend {
         vm: VmService::new(deps.engines),
         connector: deps.docker,
         terminal: deps.terminal,
         ready_timeout: timing.ready_timeout,
         docker_timeout: timing.docker_timeout,
-        state: AppState::default(),
+        state: state_now,
         containers: None,
         system: None,
         unreachable: false,
@@ -796,7 +800,8 @@ async fn wait_ready(vm: VmService, connector: Arc<dyn DockerConnector>, name: St
         }
         if let Some(endpoint) = &endpoint
             && let Ok(docker) = connector.connect(endpoint)
-            && docker.ping().await.is_ok()
+            // An error is an answer too; the connection that follows shows it.
+            && matches!(docker.ping().await, Ok(()) | Err(DomainError::Docker(_)))
         {
             return;
         }
