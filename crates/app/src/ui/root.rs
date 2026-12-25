@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use domain::{VmAction, VmStatus};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, UniformListScrollHandle, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    AnyElement, AppContext as _, Context, Decorations, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, UniformListScrollHandle,
+    Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    ThemeStyled as _,
+    ThemeStyled as _, TitleBar,
     button::{Button, ButtonVariants as _},
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
@@ -428,11 +428,15 @@ impl RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = self.content(cx);
-        h_flex()
+        // GNOME on Wayland draws no title bar.
+        let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
+        let body = h_flex()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .items_start()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -445,7 +449,13 @@ impl Render for RootView {
                     .child(self.topbar(cx))
                     .child(div().flex_1().min_h_0().child(content)),
             )
-            .child(self.toasts(cx))
+            .child(self.toasts(cx));
+        v_flex()
+            .size_full()
+            .when(client_decorated, |this| {
+                this.child(TitleBar::new().child("Moorage"))
+            })
+            .child(body)
     }
 }
 

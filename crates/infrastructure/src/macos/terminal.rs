@@ -1,13 +1,10 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use domain::{DomainError, Endpoint, Result, Terminal, TerminalLauncher};
 
 use crate::paths;
-
-/// Prefers bash inside the container.
-const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
+use crate::terminal::{SHELL, check_container_id, save, saved, utf8};
 
 const TERMINAL_APP_SCRIPT: &str = r#"on run argv
     set shellCommand to item 1 of argv
@@ -59,16 +56,11 @@ impl TerminalLauncher for MacTerminal {
     }
 
     fn chosen(&self) -> Terminal {
-        let name = fs::read_to_string(&self.settings).unwrap_or_default();
-        let mut terminals = self.available().into_iter();
-        let chosen = terminals.find(|t| t.name() == name.trim());
-        chosen.unwrap_or(Terminal::TerminalApp)
+        saved(&self.settings, &self.available()).unwrap_or(Terminal::TerminalApp)
     }
 
     fn choose(&self, terminal: Terminal) -> Result<()> {
-        let dir = self.settings.parent().map_or(Ok(()), fs::create_dir_all);
-        dir.and_then(|()| fs::write(&self.settings, terminal.name()))
-            .map_err(|e| DomainError::Command(format!("Could not save the terminal choice: {e}")))
+        save(&self.settings, terminal)
     }
 
     fn open_shell(
@@ -120,23 +112,11 @@ fn launch(terminal: Terminal, command: &str) -> (&'static str, Vec<&str>) {
 }
 
 pub fn shell_command(docker: &Path, socket: &Path, container_id: &str) -> Result<String> {
-    let valid = container_id.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && container_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
-    if !valid {
-        return Err(DomainError::Command(format!(
-            "Invalid container id: {container_id:?}"
-        )));
-    }
-    let text = |path: &Path| {
-        let not_utf8 = || DomainError::Command(format!("Path is not UTF-8: {path:?}"));
-        path.to_str().map(String::from).ok_or_else(not_utf8)
-    };
+    check_container_id(container_id)?;
     Ok(format!(
         "{} -H {} exec -it {container_id} /bin/sh -c {}",
-        quote(&text(docker)?),
-        quote(&format!("unix://{}", text(socket)?)),
+        quote(utf8(docker)?),
+        quote(&format!("unix://{}", utf8(socket)?)),
         quote(SHELL)
     ))
 }
@@ -148,6 +128,8 @@ fn quote(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::testing::{temp_dir, write_file};
 

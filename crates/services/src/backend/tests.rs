@@ -339,6 +339,20 @@ async fn vm_dying_clears_containers() {
 }
 
 #[tokio::test]
+async fn docker_that_answers_with_an_error_is_not_unreachable() {
+    let (mut h, docker) = Harness::running();
+    *docker.ping.lock().unwrap() = Err(DomainError::VmUnreachable("gone".into()));
+    h.until("unreachable", |s| {
+        s.profiles_checked && s.vm == VmStatus::Stopped
+    })
+    .await;
+    *docker.ping.lock().unwrap() = Err(DomainError::Docker("not in the docker group".into()));
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert_eq!(state.toasts[0].message, "not in the docker group");
+    h.stays("running", |s| s.vm == VmStatus::Running).await;
+}
+
+#[tokio::test]
 async fn result_of_previous_profile_is_dropped() {
     let (mut h, docker) = Harness::new(Ok(vec![
         profile("default", VmStatus::Running),

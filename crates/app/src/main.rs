@@ -47,6 +47,8 @@ fn main() {
                     title: Some("Moorage".into()),
                     ..Default::default()
                 }),
+                // Links the window to `moorage.desktop` on Linux.
+                app_id: Some("moorage".into()),
                 ..Default::default()
             };
             let window = cx.open_window(options, move |window, cx| {

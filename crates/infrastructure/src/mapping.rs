@@ -231,7 +231,28 @@ pub fn unpublished_port(inspect: &ContainerInspectResponse) -> Option<u16> {
     })
 }
 
+/// Connecting to the system socket on Linux takes root or the `docker` group.
+#[cfg(target_os = "linux")]
+pub fn permission_denied() -> DomainError {
+    DomainError::Docker(
+        "Your user is not allowed to use Docker. Run “sudo usermod -aG docker $USER” in a \
+         terminal, then log out and in again."
+            .into(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn is_permission_denied(error: &(dyn std::error::Error + 'static)) -> bool {
+    let io = error.downcast_ref::<std::io::Error>();
+    io.is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        || error.source().is_some_and(is_permission_denied)
+}
+
 pub fn map_error(error: Error) -> DomainError {
+    #[cfg(target_os = "linux")]
+    if is_permission_denied(&error) {
+        return permission_denied();
+    }
     match error {
         Error::DockerResponseServerError {
             status_code,

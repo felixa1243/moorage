@@ -21,7 +21,7 @@ pub fn platform() -> Platform {
             colima: ColimaCli::from_env(),
             user_home: std::env::home_dir().unwrap_or_default(),
         }),
-        docker: Arc::new(BollardConnector),
+        docker: Arc::new(BollardConnector::default()),
         terminal: Arc::new(terminal::MacTerminal::from_env()),
     }
 }

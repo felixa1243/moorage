@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +31,14 @@ use crate::mapping::{
 /// Seconds to wait for response headers; prunes of large disks are slow.
 const TIMEOUT_SECS: u64 = 120;
 
-pub struct BollardConnector;
+/// Blocking. Fails for a socket that must not be connected to now.
+pub type Guard = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
+
+#[derive(Default)]
+pub struct BollardConnector {
+    /// Asked before every use of the API.
+    pub guard: Option<Guard>,
+}
 
 impl DockerConnector for BollardConnector {
     fn connect(&self, endpoint: &Endpoint) -> Result<Arc<dyn DockerRepository>> {
@@ -49,6 +56,7 @@ impl DockerConnector for BollardConnector {
             raw,
             negotiated: Arc::default(),
             socket: path.clone(),
+            guard: self.guard.clone(),
         }))
     }
 }
@@ -57,6 +65,7 @@ pub struct DockerClient {
     raw: Docker,
     negotiated: Arc<OnceCell<Docker>>,
     socket: PathBuf,
+    guard: Option<Guard>,
 }
 
 /// The client at the daemon's API version, negotiated on first use.
@@ -68,6 +77,11 @@ async fn negotiate<'a>(cell: &'a OnceCell<Docker>, raw: &Docker) -> Result<&'a D
 
 impl DockerClient {
     async fn api(&self) -> Result<&Docker> {
+        if let Some(guard) = self.guard.clone() {
+            let socket = self.socket.clone();
+            let check = tokio::task::spawn_blocking(move || guard(&socket)).await;
+            check.map_err(|e| DomainError::Docker(e.to_string()))??;
+        }
         negotiate(&self.negotiated, &self.raw).await
     }
 
@@ -391,11 +405,44 @@ mod tests {
     #[test]
     fn connect_missing_socket_is_unreachable() {
         let socket = temp_dir("connect_missing_socket").join("docker.sock");
-        let error = BollardConnector
+        let error = BollardConnector::default()
             .connect(&Endpoint::Unix(socket))
             .err()
             .unwrap();
         assert!(matches!(error, DomainError::VmUnreachable(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn guard_keeps_the_socket_untouched() {
+        let socket = temp_dir("guard").join("docker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stopped = DomainError::VmUnreachable("stopped".into());
+        let error = stopped.clone();
+        let connector = BollardConnector {
+            guard: Some(Arc::new(move |_| Err(error.clone()))),
+        };
+        let docker = connector.connect(&Endpoint::Unix(socket)).unwrap();
+        assert_eq!(docker.list_containers().await, Err(stopped));
+        assert!(listener.accept().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn socket_without_access_says_what_to_do() {
+        use std::os::unix::{fs::PermissionsExt, net};
+        let socket = temp_dir("socket_without_access").join("docker.sock");
+        let _listener = net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if net::UnixStream::connect(&socket).is_ok() {
+            return eprintln!("skipped: root may connect to any socket");
+        }
+        let docker = BollardConnector::default()
+            .connect(&Endpoint::Unix(socket))
+            .unwrap();
+        let denied = crate::mapping::permission_denied();
+        assert!(matches!(&denied, DomainError::Docker(m) if m.contains("usermod -aG docker")));
+        assert_eq!(docker.ping().await, Err(denied));
     }
 
     fn console(bytes: &'static str) -> Result<LogOutput> {

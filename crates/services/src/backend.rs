@@ -348,6 +348,11 @@ impl Backend {
                 }
             }
             Event::Connected(Err(error)) | Event::Containers(Err(error)) => {
+                if self.unreachable {
+                    // It answered, if only with an error.
+                    self.unreachable = false;
+                    self.state.vm = VmStatus::Running;
+                }
                 if self.docker_error.as_ref() != Some(&error) {
                     self.docker_error = Some(error.clone());
                     self.error_toast(error);

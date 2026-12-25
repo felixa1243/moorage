@@ -1,0 +1,6 @@
+# Build dependencies of Moorage on Linux, for checking the Linux build from another OS.
+FROM rust:1-bookworm
+RUN rustup component add clippy
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev \
+    libxkbcommon-x11-dev && rm -rf /var/lib/apt/lists/*
