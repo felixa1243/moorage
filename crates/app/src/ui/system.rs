@@ -38,10 +38,11 @@ impl RootView {
         };
         let usage = match &system.usage {
             Some(usage) => format!(
-                "Images {}, containers {}, volumes {}",
+                "Images {}, containers {}, volumes {}, build cache {}",
                 format_bytes(usage.images),
                 format_bytes(usage.containers),
-                format_bytes(usage.volumes)
+                format_bytes(usage.volumes),
+                format_bytes(usage.build_cache)
             ),
             None => "Docker could not measure it.".into(),
         };
@@ -74,8 +75,13 @@ impl RootView {
                     ),
             )
             .children(
-                [PruneKind::Containers, PruneKind::Images, PruneKind::Volumes]
-                    .map(|kind| self.prune_button(kind, cx)),
+                [
+                    PruneKind::Containers,
+                    PruneKind::Images,
+                    PruneKind::Volumes,
+                    PruneKind::BuildCache,
+                ]
+                .map(|kind| self.prune_button(kind, cx)),
             );
 
         let (images, volumes) = (system.clone(), system);
@@ -112,6 +118,7 @@ impl RootView {
             PruneKind::Containers => "Prune Containers…",
             PruneKind::Images => "Prune Images…",
             PruneKind::Volumes => "Prune Volumes…",
+            PruneKind::BuildCache => "Prune Build Cache…",
         };
         let pruning = self.state.pruning.get(&self.state.selected);
         Button::new(label)
@@ -151,6 +158,11 @@ fn confirm_prune(
             "Delete all unused volumes?",
             "Every volume that no container uses is deleted, named ones too. \
              The data in them is lost. This cannot be undone.",
+        ),
+        PruneKind::BuildCache => (
+            "Delete the build cache?",
+            "All build cache not in use is deleted. Containers, images and volumes stay, \
+             but your next image builds will be slower. This cannot be undone.",
         ),
     };
     let view = cx.entity();

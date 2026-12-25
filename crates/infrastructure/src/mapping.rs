@@ -116,6 +116,11 @@ pub fn parse_legacy_df(body: &[u8]) -> Result<(DiskUsage, HashMap<String, u64>)>
         images,
         containers,
         volumes: sizes.values().sum(),
+        // Shared entries are image layers, already in `images`.
+        build_cache: list("BuildCache")
+            .filter(|c| c["Shared"].as_bool() != Some(true))
+            .filter_map(|c| c["Size"].as_u64())
+            .sum(),
     };
     Ok((usage, sizes))
 }
@@ -421,6 +426,7 @@ mod tests {
     #[test]
     fn parses_legacy_df() {
         let body = br#"{
+            "BuildCache":[{"Size":7,"Shared":false},{"Size":100,"Shared":true},{"Size":3}],
             "LayersSize": 1000,
             "Images": [{"Id": "sha256:a", "Size": 900}],
             "Containers": [{"Id": "a", "SizeRw": 5}, {"Id": "b"}, {"Id": "c", "SizeRw": 7}],
@@ -428,13 +434,13 @@ mod tests {
                 {"Name": "data", "UsageData": {"Size": 30, "RefCount": 1}},
                 {"Name": "nfs", "UsageData": {"Size": -1, "RefCount": 0}},
                 {"Name": "bare", "UsageData": null}
-            ],
-            "BuildCache": null
+            ]
         }"#;
         let (usage, sizes) = parse_legacy_df(body).unwrap();
         assert_eq!(
             usage,
             DiskUsage {
+                build_cache: 10,
                 images: 1000,
                 containers: 12,
                 volumes: 30

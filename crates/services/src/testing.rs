@@ -68,6 +68,7 @@ impl MockDocker {
             volumes_delay: Mutex::default(),
             volume_lists: Mutex::default(),
             usage: Mutex::new(Ok(DiskUsage {
+                build_cache: 0,
                 images: 0,
                 containers: 0,
                 volumes: 0,

@@ -10,7 +10,8 @@ use bollard::errors::Error;
 use bollard::models::{ContainerInspectResponse, ContainerSummaryStateEnum};
 use bollard::query_parameters::{
     DataUsageOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
-    PruneImagesOptionsBuilder, PruneVolumesOptionsBuilder, RemoveContainerOptionsBuilder,
+    PruneBuildOptionsBuilder, PruneImagesOptionsBuilder, PruneVolumesOptionsBuilder,
+    RemoveContainerOptionsBuilder,
 };
 use domain::{
     ContainerAction, ContainerDetail, ContainerStatus, ContainerSummary, DiskUsage,
@@ -82,6 +83,7 @@ impl DockerClient {
         }
         let volumes = df.volume_usage.unwrap_or_default();
         let usage = DiskUsage {
+            build_cache: bytes(df.build_cache_usage.and_then(|u| u.total_size)),
             images: bytes(df.image_usage.and_then(|u| u.total_size)),
             containers: bytes(df.container_usage.and_then(|u| u.total_size)),
             volumes: bytes(volumes.total_size),
@@ -232,6 +234,13 @@ impl DockerRepository for DockerClient {
                     .filters(&filters)
                     .build();
                 api.prune_volumes(Some(options))
+                    .await
+                    .map(|r| r.space_reclaimed)
+            }
+            PruneKind::BuildCache => {
+                // Without `all`, Docker keeps most of the cache.
+                let options = PruneBuildOptionsBuilder::default().all(true).build();
+                api.prune_build(Some(options))
                     .await
                     .map(|r| r.space_reclaimed)
             }

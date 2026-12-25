@@ -84,6 +84,8 @@ pub struct DiskUsage {
     pub images: u64,
     pub containers: u64,
     pub volumes: u64,
+    /// May overlap `images` (containerd image store), so `total` leaves it out.
+    pub build_cache: u64,
 }
 
 impl DiskUsage {
@@ -144,6 +146,7 @@ pub enum PruneKind {
     Containers,
     Images,
     Volumes,
+    BuildCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,6 +173,7 @@ mod tests {
     #[test]
     fn disk_usage_total() {
         let usage = DiskUsage {
+            build_cache: 100,
             images: 1,
             containers: 2,
             volumes: 3,

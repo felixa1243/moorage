@@ -427,6 +427,7 @@ impl Backend {
                             PruneKind::Containers => "stopped containers",
                             PruneKind::Images => "dangling images",
                             PruneKind::Volumes => "unused volumes",
+                            PruneKind::BuildCache => "build cache",
                         };
                         let reclaimed = format_bytes(reclaimed);
                         let message = format!("{profile}: {what} pruned, {reclaimed} reclaimed.");

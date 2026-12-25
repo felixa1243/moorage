@@ -893,6 +893,7 @@ async fn prune_refreshes_system() {
         .await;
     *docker.volumes.lock().unwrap() = Ok(vec![volume("data")]);
     *docker.usage.lock().unwrap() = Ok(DiskUsage {
+        build_cache: 0,
         images: 1,
         containers: 2,
         volumes: 3,

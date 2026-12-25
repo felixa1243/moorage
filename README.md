@@ -11,7 +11,7 @@ containers. Written in Rust with GPUI. No telemetry; it talks to Docker only ove
 - Inspect environment variables, mounts, networks, command and labels.
 - Group containers by Compose project; start or stop a whole project.
 - Open a container shell in Terminal, iTerm2 or Ghostty.
-- See images, volumes and disk usage; prune stopped containers, dangling images and unused volumes.
+- See images, volumes and disk usage; prune stopped containers, dangling images, unused volumes and the build cache.
 - Say which host port is taken when a container cannot start.
 
 ## Install
