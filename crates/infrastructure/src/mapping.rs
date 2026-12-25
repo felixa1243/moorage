@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use bollard::errors::Error;
 use bollard::models::PortSummary;
-use domain::{DomainError, LogEntry, LogSource, PortMapping};
+use domain::{DiskUsage, DomainError, LogEntry, LogSource, PortMapping, Result};
 
 const MAX_LINE_CHARS: usize = 10_000;
+const MAX_CARRY_BYTES: usize = 64 * 1024;
 
 /// Sorted by container port; a port published on both `0.0.0.0` and `::` is listed once.
 pub fn map_ports(ports: Vec<PortSummary>) -> Vec<PortMapping> {
@@ -48,6 +51,7 @@ pub fn parse_log_chunk(source: LogSource, bytes: &[u8]) -> LogEntry {
     let mut message = strip_ansi(message);
     if let Some((end, _)) = message.char_indices().nth(MAX_LINE_CHARS) {
         message.truncate(end);
+        message.shrink_to_fit();
     }
     LogEntry {
         source,
@@ -61,6 +65,70 @@ pub fn parse_log_lines(source: LogSource, bytes: &[u8]) -> Vec<LogEntry> {
     bytes
         .split_inclusive(|b| *b == b'\n')
         .map(|line| parse_log_chunk(source.clone(), line))
+        .collect()
+}
+
+/// Reassembles lines from a TTY log, which arrives as arbitrary byte chunks.
+#[derive(Default)]
+pub struct LineBuffer {
+    carry: Vec<u8>,
+    dropping: bool,
+}
+
+impl LineBuffer {
+    /// Returns the bytes of the lines this chunk completed. A line over the cap is
+    /// returned cut off, and the rest of it is discarded.
+    pub fn push(&mut self, mut chunk: &[u8]) -> Vec<u8> {
+        if self.dropping {
+            let Some(end) = chunk.iter().position(|b| *b == b'\n') else {
+                return Vec::new();
+            };
+            chunk = &chunk[end + 1..];
+            self.dropping = false;
+        }
+        self.carry.extend_from_slice(chunk);
+        let end = self.carry.iter().rposition(|b| *b == b'\n');
+        let mut lines: Vec<u8> = self.carry.drain(..end.map_or(0, |i| i + 1)).collect();
+        if self.carry.len() > MAX_CARRY_BYTES {
+            lines.append(&mut self.carry);
+            self.dropping = true;
+        }
+        lines
+    }
+
+    /// The unterminated last line, at stream end.
+    pub fn flush(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.carry)
+    }
+}
+
+/// `/system/df` as answered before Docker Engine 29: usage and the known volume sizes.
+pub fn parse_legacy_df(body: &[u8]) -> Result<(DiskUsage, HashMap<String, u64>)> {
+    let unexpected = || DomainError::Docker("unexpected disk usage response".to_string());
+    let df: serde_json::Value = serde_json::from_slice(body).map_err(|_| unexpected())?;
+    let images = df["LayersSize"].as_u64().ok_or_else(unexpected)?;
+    let list = |key: &str| df[key].as_array().into_iter().flatten();
+    let containers = list("Containers")
+        .filter_map(|c| c["SizeRw"].as_u64())
+        .sum();
+    let sizes = volume_sizes(list("Volumes"));
+    let usage = DiskUsage {
+        images,
+        containers,
+        volumes: sizes.values().sum(),
+    };
+    Ok((usage, sizes))
+}
+
+/// Name and size of each volume in a `df` answer; a size of -1 (unknown) is left out.
+pub fn volume_sizes<'a>(
+    volumes: impl Iterator<Item = &'a serde_json::Value>,
+) -> HashMap<String, u64> {
+    volumes
+        .filter_map(|volume| {
+            let size = volume["UsageData"]["Size"].as_u64()?;
+            Some((volume["Name"].as_str()?.to_string(), size))
+        })
         .collect()
 }
 
@@ -104,7 +172,7 @@ pub fn parse_port_conflict(msg: &str) -> Option<u16> {
     if !msg.contains("port is already allocated") && !msg.contains("address already in use") {
         return None;
     }
-    // Each marker is followed by `[for ]host:port`.
+    // Each marker is followed by `[for ]host:port`; old daemons write the host `::` bare.
     [
         "Bind for ",
         "listen tcp4 ",
@@ -118,9 +186,14 @@ pub fn parse_port_conflict(msg: &str) -> Option<u16> {
     .iter()
     .find_map(|marker| {
         let (_, address) = msg.split_once(marker)?;
-        let port = match address.split_once('[') {
-            Some((before, v6)) if !before.contains(':') => v6.split_once("]:")?.1,
-            _ => address.split_once(':')?.1,
+        let address = address.strip_prefix("for ").unwrap_or(address);
+        let port = if let Some(port) = address.strip_prefix(":::") {
+            port
+        } else {
+            match address.split_once('[') {
+                Some((before, v6)) if !before.contains(':') => v6.split_once("]:")?.1,
+                _ => address.split_once(':')?.1,
+            }
         };
         port.split(|c: char| !c.is_ascii_digit())
             .next()?
@@ -139,11 +212,11 @@ pub fn map_error(error: Error) -> DomainError {
             None if status_code == 404 => DomainError::NotFound(message),
             None => DomainError::Docker(message),
         },
+        Error::RequestTimeoutError => DomainError::Docker("request timed out".to_string()),
         Error::IOError { .. }
         | Error::HyperResponseError { .. }
         | Error::HyperLegacyError { .. }
-        | Error::SocketNotFoundError(_)
-        | Error::RequestTimeoutError => DomainError::VmUnreachable(error.to_string()),
+        | Error::SocketNotFoundError(_) => DomainError::VmUnreachable(error.to_string()),
         other => DomainError::Docker(other.to_string()),
     }
 }
@@ -203,6 +276,12 @@ mod tests {
                 5432,
             ),
             ("Bind for [::]:3000 failed: port is already allocated", 3000),
+            ("Bind for :::8080 failed: port is already allocated", 8080),
+            ("listen tcp6 :::8081: bind: address already in use", 8081),
+            (
+                "failed to bind host port for :::8082:172.17.0.2:80/tcp: address already in use",
+                8082,
+            ),
             // Docker 28+
             (
                 "failed to bind host port for 0.0.0.0:9000:172.17.0.2:80/tcp: address already in use",
@@ -235,6 +314,10 @@ mod tests {
         );
         assert_eq!(server(404, "gone"), DomainError::NotFound("gone".into()));
         assert_eq!(server(409, "busy"), DomainError::Docker("busy".into()));
+        assert_eq!(
+            map_error(Error::RequestTimeoutError),
+            DomainError::Docker("request timed out".into())
+        );
         let io = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         assert!(matches!(
             map_error(io.into()),
@@ -278,5 +361,67 @@ mod tests {
     fn log_line_truncates() {
         let entry = line("é".repeat(20_000).as_bytes());
         assert_eq!(entry.message.chars().count(), 10_000);
+        assert_eq!(entry.message.capacity(), entry.message.len());
+    }
+
+    #[test]
+    fn tty_line_split_across_chunks() {
+        let whole = "2024-05-01T10:00:00Z \x1b[31mcaf\u{e9}\x1b[0m\r\nnext".as_bytes();
+        let escape = whole.iter().position(|b| *b == b'[').unwrap();
+        let inside_char = whole.iter().position(|b| *b == 0xc3).unwrap() + 1;
+        for split in [escape, inside_char] {
+            let mut buffer = LineBuffer::default();
+            assert!(buffer.push(&whole[..split]).is_empty());
+            let lines = parse_log_lines(LogSource::Stdout, &buffer.push(&whole[split..]));
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].message, "caf\u{e9}");
+            assert_eq!(buffer.flush(), b"next");
+            assert!(buffer.flush().is_empty());
+        }
+    }
+
+    #[test]
+    fn tty_unterminated_input_stays_bounded() {
+        let mut buffer = LineBuffer::default();
+        let mut emitted = 0;
+        for _ in 0..100 {
+            emitted += buffer.push(&[b'x'; 4096]).len();
+            assert!(buffer.carry.len() <= MAX_CARRY_BYTES);
+        }
+        // Emitted once, at the cap; the rest of that line is discarded.
+        assert!(emitted > MAX_CARRY_BYTES && emitted <= MAX_CARRY_BYTES + 4096);
+        assert!(buffer.flush().is_empty());
+        assert_eq!(buffer.push(b"tail of it\nok\n"), b"ok\n");
+    }
+
+    #[test]
+    fn parses_legacy_df() {
+        let body = br#"{
+            "LayersSize": 1000,
+            "Images": [{"Id": "sha256:a", "Size": 900}],
+            "Containers": [{"Id": "a", "SizeRw": 5}, {"Id": "b"}, {"Id": "c", "SizeRw": 7}],
+            "Volumes": [
+                {"Name": "data", "UsageData": {"Size": 30, "RefCount": 1}},
+                {"Name": "nfs", "UsageData": {"Size": -1, "RefCount": 0}},
+                {"Name": "bare", "UsageData": null}
+            ],
+            "BuildCache": null
+        }"#;
+        let (usage, sizes) = parse_legacy_df(body).unwrap();
+        assert_eq!(
+            usage,
+            DiskUsage {
+                images: 1000,
+                containers: 12,
+                volumes: 30
+            }
+        );
+        assert_eq!(sizes, HashMap::from([("data".to_string(), 30)]));
+
+        let empty = br#"{"LayersSize": 0, "Containers": null, "Volumes": null}"#;
+        assert_eq!(parse_legacy_df(empty).unwrap().0.total(), 0);
+        // Not a df answer: an error, never a silent zero.
+        assert!(parse_legacy_df(b"{}").is_err());
+        assert!(parse_legacy_df(b"<html>").is_err());
     }
 }

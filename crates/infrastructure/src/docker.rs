@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bollard::Docker;
 use bollard::container::LogOutput;
+use bollard::errors::Error;
 use bollard::models::{ContainerInspectResponse, ContainerSummaryStateEnum};
 use bollard::query_parameters::{
     DataUsageOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
@@ -12,13 +14,17 @@ use bollard::query_parameters::{
 };
 use domain::{
     ContainerAction, ContainerDetail, ContainerStatus, ContainerSummary, DiskUsage,
-    DockerConnector, DockerRepository, DomainError, ImageSummary, LogSource, LogStream, Mount,
-    Network, PruneKind, Result, VolumeSummary,
+    DockerConnector, DockerRepository, DomainError, ImageSummary, LogEntry, LogSource, LogStream,
+    Mount, Network, PruneKind, Result, VolumeSummary,
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
 
-use crate::mapping::{map_error, map_ports, parse_log_lines};
+use crate::mapping::{
+    LineBuffer, map_error, map_ports, parse_legacy_df, parse_log_lines, volume_sizes,
+};
 
 /// Seconds to wait for response headers; prunes of large disks are slow.
 const TIMEOUT_SECS: u64 = 120;
@@ -26,37 +32,76 @@ const TIMEOUT_SECS: u64 = 120;
 pub struct BollardConnector;
 
 impl DockerConnector for BollardConnector {
-    fn connect(&self, socket: &Path) -> Result<Arc<dyn DockerRepository>> {
-        let socket = socket.to_str().ok_or_else(|| {
-            DomainError::VmUnreachable(format!("socket path is not UTF-8: {socket:?}"))
+    fn connect(&self, path: &Path) -> Result<Arc<dyn DockerRepository>> {
+        let socket = path.to_str().ok_or_else(|| {
+            DomainError::VmUnreachable(format!("socket path is not UTF-8: {path:?}"))
         })?;
         let raw = Docker::connect_with_unix(socket, TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)
             .map_err(map_error)?;
         Ok(Arc::new(DockerClient {
             raw,
-            negotiated: OnceCell::new(),
+            negotiated: Arc::default(),
+            socket: path.to_path_buf(),
         }))
     }
 }
 
 pub struct DockerClient {
     raw: Docker,
-    negotiated: OnceCell<Docker>,
+    negotiated: Arc<OnceCell<Docker>>,
+    socket: PathBuf,
+}
+
+/// The client at the daemon's API version, negotiated on first use.
+async fn negotiate<'a>(cell: &'a OnceCell<Docker>, raw: &Docker) -> Result<&'a Docker> {
+    cell.get_or_try_init(|| raw.clone().negotiate_version())
+        .await
+        .map_err(map_error)
 }
 
 impl DockerClient {
-    /// The client at the daemon's API version, negotiated on first use (normally `ping`).
     async fn api(&self) -> Result<&Docker> {
-        self.negotiated
-            .get_or_try_init(|| self.raw.clone().negotiate_version())
-            .await
-            .map_err(map_error)
+        negotiate(&self.negotiated, &self.raw).await
     }
 
     async fn containers(&self) -> Result<Vec<bollard::models::ContainerSummary>> {
         let options = ListContainersOptionsBuilder::default().all(true).build();
         let api = self.api().await?;
         api.list_containers(Some(options)).await.map_err(map_error)
+    }
+
+    /// Disk usage, plus volume sizes when `verbose`.
+    async fn data_usage(&self, verbose: bool) -> Result<(DiskUsage, HashMap<String, u64>)> {
+        let options = DataUsageOptionsBuilder::default().verbose(verbose).build();
+        let api = self.api().await?;
+        let df = api.df(Some(options)).await.map_err(map_error)?;
+        // All absent means Engine < 29, whose answer bollard cannot read.
+        if df.image_usage.is_none() && df.container_usage.is_none() && df.volume_usage.is_none() {
+            return self.legacy_df().await;
+        }
+        let volumes = df.volume_usage.unwrap_or_default();
+        let usage = DiskUsage {
+            images: bytes(df.image_usage.and_then(|u| u.total_size)),
+            containers: bytes(df.container_usage.and_then(|u| u.total_size)),
+            volumes: bytes(volumes.total_size),
+        };
+        Ok((usage, volume_sizes(volumes.items.iter().flatten())))
+    }
+
+    async fn legacy_df(&self) -> Result<(DiskUsage, HashMap<String, u64>)> {
+        let io = |error: std::io::Error| map_error(error.into());
+        // HTTP/1.0: the daemon sends the body unchunked and then closes.
+        let exchange = async {
+            let mut socket = UnixStream::connect(&self.socket).await.map_err(io)?;
+            let request = b"GET /v1.41/system/df HTTP/1.0\r\nHost: docker\r\n\r\n";
+            socket.write_all(request).await.map_err(io)?;
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.map_err(io)?;
+            parse_legacy_df(http_body(&response)?)
+        };
+        tokio::time::timeout(Duration::from_secs(TIMEOUT_SECS), exchange)
+            .await
+            .map_err(|_| map_error(Error::RequestTimeoutError))?
     }
 }
 
@@ -104,23 +149,17 @@ impl DockerRepository for DockerClient {
             .timestamps(true)
             .tail(&tail.to_string())
             .build();
-        // Sync, so no negotiating here; the container list that supplied `id` already did.
-        let api = self.negotiated.get().unwrap_or(&self.raw);
-        Box::pin(api.logs(id, Some(options)).flat_map(|chunk| {
-            stream::iter(match chunk {
-                Ok(output) => {
-                    let (source, bytes) = match output {
-                        LogOutput::StdErr { message } => (LogSource::Stderr, message),
-                        LogOutput::StdOut { message }
-                        | LogOutput::StdIn { message }
-                        | LogOutput::Console { message } => (LogSource::Stdout, message),
-                    };
-                    let lines = parse_log_lines(source, &bytes);
-                    lines.into_iter().map(Ok).collect()
-                }
-                Err(error) => vec![Err(map_error(error))],
-            })
-        }))
+        let (cell, raw, id) = (self.negotiated.clone(), self.raw.clone(), id.to_owned());
+        let chunks = stream::once(async move {
+            match negotiate(&cell, &raw).await {
+                Ok(api) => api
+                    .logs(&id, Some(options))
+                    .map(|chunk| chunk.map_err(map_error))
+                    .left_stream(),
+                Err(error) => stream::iter([Err(error)]).right_stream(),
+            }
+        });
+        Box::pin(entries(chunks.flatten()))
     }
 
     async fn list_images(&self) -> Result<Vec<ImageSummary>> {
@@ -158,20 +197,9 @@ impl DockerRepository for DockerClient {
             .flat_map(|c| c.mounts.unwrap_or_default())
             .filter_map(|mount| mount.name)
             .collect();
-        // Sizes only come with a verbose `df` (Docker 29+), and are optional: never fail on them.
-        let options = DataUsageOptionsBuilder::default().verbose(true).build();
-        let sizes: HashMap<String, u64> = api
-            .df(Some(options))
-            .await
-            .ok()
-            .and_then(|df| df.volume_usage?.items)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|item| {
-                let size = item["UsageData"]["Size"].as_u64()?; // -1 means unknown
-                Some((item["Name"].as_str()?.to_string(), size))
-            })
-            .collect();
+        // Sizes are optional: never fail the list on them.
+        let sizes = self.data_usage(true).await.map(|(_, sizes)| sizes);
+        let sizes = sizes.unwrap_or_default();
         Ok(volumes
             .into_iter()
             .map(|volume| VolumeSummary {
@@ -184,19 +212,7 @@ impl DockerRepository for DockerClient {
     }
 
     async fn disk_usage(&self) -> Result<DiskUsage> {
-        let api = self.api().await?;
-        let df = api.df(None).await.map_err(map_error)?;
-        // Older daemons answer in a shape bollard cannot read; do not report that as zero bytes.
-        if df.image_usage.is_none() && df.container_usage.is_none() && df.volume_usage.is_none() {
-            return Err(DomainError::Docker(
-                "Disk usage needs Docker Engine 29 or newer.".to_string(),
-            ));
-        }
-        Ok(DiskUsage {
-            images: bytes(df.image_usage.and_then(|u| u.total_size)),
-            containers: bytes(df.container_usage.and_then(|u| u.total_size)),
-            volumes: bytes(df.volume_usage.and_then(|u| u.total_size)),
-        })
+        Ok(self.data_usage(false).await?.0)
     }
 
     async fn prune(&self, kind: PruneKind) -> Result<u64> {
@@ -225,6 +241,42 @@ impl DockerRepository for DockerClient {
         };
         Ok(bytes(reclaimed.map_err(map_error)?))
     }
+}
+
+/// Turns raw log chunks into entries. `Console` (TTY containers) cuts lines anywhere,
+/// so only it is buffered; multiplexed chunks already hold whole lines.
+fn entries(chunks: impl Stream<Item = Result<LogOutput>>) -> impl Stream<Item = Result<LogEntry>> {
+    let mut tty = LineBuffer::default();
+    // The trailing `None` marks the end of the stream, where a partial TTY line is flushed.
+    let chunks = chunks.map(Some).chain(stream::iter([None]));
+    chunks.flat_map(move |chunk| {
+        let (source, bytes, error) = match chunk {
+            Some(Ok(LogOutput::StdErr { message })) => (LogSource::Stderr, message, None),
+            Some(Ok(LogOutput::StdOut { message } | LogOutput::StdIn { message })) => {
+                (LogSource::Stdout, message, None)
+            }
+            Some(Ok(LogOutput::Console { message })) => {
+                (LogSource::Stdout, tty.push(&message).into(), None)
+            }
+            Some(Err(error)) => (LogSource::Stdout, tty.flush().into(), Some(error)),
+            None => (LogSource::Stdout, tty.flush().into(), None),
+        };
+        let lines = parse_log_lines(source, &bytes).into_iter().map(Ok);
+        stream::iter(lines.chain(error.map(Err)).collect::<Vec<_>>())
+    })
+}
+
+/// The body of a successful HTTP response.
+fn http_body(response: &[u8]) -> Result<&[u8]> {
+    let unexpected = |what: &str| DomainError::Docker(format!("disk usage request failed: {what}"));
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n");
+    let end = end.ok_or_else(|| unexpected("truncated response"))?;
+    let status = response.split(|b| *b == b'\r').next().unwrap_or_default();
+    let status = String::from_utf8_lossy(status);
+    if status.split(' ').nth(1) != Some("200") {
+        return Err(unexpected(&status));
+    }
+    Ok(&response[end + 4..])
 }
 
 /// Docker reports sizes as `i64`, with -1 for unknown.
@@ -307,12 +359,59 @@ fn name(raw: Option<String>) -> String {
 mod tests {
     use super::*;
     use crate::testing::temp_dir;
-    use domain::DomainError;
+    use futures_util::FutureExt;
 
     #[test]
     fn connect_missing_socket_is_unreachable() {
         let socket = temp_dir("connect_missing_socket").join("docker.sock");
         let error = BollardConnector.connect(&socket).err().unwrap();
         assert!(matches!(error, DomainError::VmUnreachable(_)), "{error:?}");
+    }
+
+    fn console(bytes: &'static str) -> Result<LogOutput> {
+        Ok(LogOutput::Console {
+            message: bytes.into(),
+        })
+    }
+
+    #[test]
+    fn only_tty_chunks_are_reassembled() {
+        let stderr = |bytes: &'static str| {
+            Ok(LogOutput::StdErr {
+                message: bytes.into(),
+            })
+        };
+        let lost = DomainError::VmUnreachable("gone".into());
+        let chunks = [
+            console("hel"),
+            stderr("partial frame"),
+            console("lo\nwor"),
+            console("ld"),
+            Err(lost.clone()),
+        ];
+        let got: Vec<_> = entries(stream::iter(chunks))
+            .map(|entry| entry.map(|e| e.message))
+            .collect::<Vec<_>>()
+            .now_or_never()
+            .unwrap();
+        let ok = |text: &str| Ok(text.to_string());
+        assert_eq!(
+            got,
+            [ok("partial frame"), ok("hello"), ok("world"), Err(lost)]
+        );
+
+        let at_end = entries(stream::iter([console("no newline")]))
+            .collect::<Vec<_>>()
+            .now_or_never()
+            .unwrap();
+        assert_eq!(at_end.len(), 1);
+    }
+
+    #[test]
+    fn http_body_needs_status_200() {
+        let ok = b"HTTP/1.0 200 OK\r\nServer: Docker\r\n\r\n{}";
+        assert_eq!(http_body(ok).unwrap(), b"{}");
+        assert!(http_body(b"HTTP/1.0 500 Internal Server Error\r\n\r\n{}").is_err());
+        assert!(http_body(b"HTTP/1.0 200 OK\r\n").is_err());
     }
 }
