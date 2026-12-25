@@ -13,13 +13,31 @@ pub const LIST: [&str; 2] = ["-l", "-v"];
 const KEEP_ALIVE: &str = "n=0; while [ $n -lt 6 ]; do sleep 5; \
      if pidof dockerd >/dev/null; then n=0; else n=$((n+1)); fi; done";
 
-/// Docker Engine of the distro itself. Without it, `docker` follows the context or `DOCKER_HOST`
-/// of the user, which may lead to another computer.
-const HOST: &str = "unix:///var/run/docker.sock";
+/// Succeeds if the distro's own Docker Engine runs and has the socket. With the WSL integration of
+/// Docker Desktop, the socket leads to Desktop's engine instead: its proxy in the distro creates it,
+/// and some setups link to it. Without the check for `dockerd`, systemd's docker.socket would start
+/// a stopped one again.
+macro_rules! own_engine {
+    () => {
+        "[ ! -L /var/run/docker.sock ] && pidof dockerd >/dev/null && \
+         ! pidof docker-desktop-user-distro >/dev/null"
+    };
+}
+const STATUS: &str = own_engine!();
 
-/// Without `pidof`, systemd's docker.socket would start a stopped `dockerd` again.
-const DIAL: &str = "pidof dockerd >/dev/null && \
-     exec docker -H unix:///var/run/docker.sock system dial-stdio";
+/// Without `-H`, `docker` follows the context or `DOCKER_HOST` of the user, which may lead to
+/// another computer.
+const DIAL: &str = concat!(
+    own_engine!(),
+    " && exec docker -H unix:///var/run/docker.sock system dial-stdio"
+);
+
+/// Passes its arguments on to `docker`. They stay whole without quotes, which Windows would need
+/// escaped, because nothing is split or expanded.
+const EXEC: &str = concat!(
+    own_engine!(),
+    " && set -f && IFS= && exec docker -H unix:///var/run/docker.sock $@"
+);
 
 #[derive(Debug, PartialEq)]
 pub struct Distro {
@@ -63,9 +81,9 @@ pub fn parse_list(output: &str) -> Vec<Distro> {
     output.lines().filter_map(distro).collect()
 }
 
-/// Succeeds if Docker Engine runs in the distro.
-pub fn status_args(distro: &str) -> [&str; 5] {
-    ["-d", distro, "--exec", "pidof", "dockerd"]
+/// Succeeds if the distro's own Docker Engine runs.
+pub fn status_args(distro: &str) -> [&str; 6] {
+    ["-d", distro, "--exec", "sh", "-c", STATUS]
 }
 
 pub fn service_args<'a>(distro: &'a str, action: &VmAction) -> [&'a str; 8] {
@@ -93,7 +111,7 @@ pub fn shell_args(endpoint: &Endpoint, container_id: &str) -> Result<Vec<String>
     check_container_id(container_id)?;
     let host;
     let engine: &[&str] = match endpoint {
-        Endpoint::Wsl(distro) => &["-d", distro, "--exec", "docker", "-H", HOST],
+        Endpoint::Wsl(distro) => &["-d", distro, "--exec", "sh", "-c", EXEC, "sh"],
         Endpoint::Pipe(name) => {
             host = format!("npipe://{}", name.replace('\\', "/"));
             &["-H", &host]
@@ -158,9 +176,7 @@ mod tests {
         let exec = format!("exec|-it|0a1b|/bin/sh|-c|{SHELL}");
         assert_eq!(
             args(Endpoint::Wsl("My Distro".into()), "0a1b"),
-            Ok(format!(
-                "-d|My Distro|--exec|docker|-H|unix:///var/run/docker.sock|{exec}"
-            ))
+            Ok(format!("-d|My Distro|--exec|sh|-c|{EXEC}|sh|{exec}"))
         );
         let desktop = || Endpoint::Pipe(crate::windows::DESKTOP_PIPE.into());
         assert_eq!(
@@ -172,14 +188,55 @@ mod tests {
     }
 
     #[test]
-    fn dials_the_engine_of_the_distro() {
-        assert!(DIAL.ends_with(&format!(" docker -H {HOST} system dial-stdio")));
+    fn scripts_check_the_engine_first() {
+        let first = format!("{STATUS} && ");
+        assert_eq!(
+            DIAL.strip_prefix(&first),
+            Some("exec docker -H unix:///var/run/docker.sock system dial-stdio")
+        );
+        assert!(EXEC.starts_with(&first));
+        assert_eq!(status_args("My Distro")[5], STATUS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_of_docker_desktop_is_not_the_distros() {
+        let dir = crate::testing::temp_dir("engine_of_docker_desktop");
+        let socket = dir.join("docker.sock");
+        let runs = |processes: &str| {
+            let pidof =
+                format!("pidof() {{ case ' {processes} ' in *\" $1 \"*) ;; *) false;; esac; }}");
+            let script = STATUS.replace("/var/run/docker.sock", socket.to_str().unwrap());
+            let mut sh = std::process::Command::new("sh");
+            let status = sh.args(["-c", &format!("{pidof}; {script}")]).status();
+            status.unwrap().success()
+        };
+        assert!(!runs(""));
+        assert!(runs("dockerd"));
+        assert!(!runs("dockerd docker-desktop-user-distro"));
+        std::os::unix::fs::symlink("/mnt/wsl/docker.sock", &socket).unwrap();
+        assert!(!runs("dockerd"));
+    }
+
+    /// Each argument must arrive as it is, without quotes in the script.
+    #[cfg(unix)]
+    #[test]
+    fn shell_script_keeps_the_arguments() {
+        let (_, exec) = EXEC.split_once("&& set").unwrap();
+        let script = format!("set{exec}").replace("exec docker", "printf [%s]");
+        let mut sh = std::process::Command::new("sh");
+        let sh = sh.args(["-c", &script, "sh", "exec", "a  b * c", SHELL]);
+        let printed = String::from_utf8(sh.output().unwrap().stdout).unwrap();
+        assert_eq!(
+            printed,
+            format!("[-H][unix:///var/run/docker.sock][exec][a  b * c][{SHELL}]")
+        );
     }
 
     #[test]
     fn distro_names_stay_out_of_the_scripts() {
         let name = "a'; reboot; '";
-        for args in [keep_alive_args(name), dial_args(name)] {
+        for args in [keep_alive_args(name), dial_args(name), status_args(name)] {
             assert_eq!(args[..5], ["-d", name, "--exec", "sh", "-c"]);
             assert!(!args[5].contains("reboot"));
             // Windows would need them escaped.

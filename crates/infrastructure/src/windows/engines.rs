@@ -129,7 +129,7 @@ mod tests {
         fn wsl(&self, args: &[&str]) -> Result<(bool, String)> {
             let (ok, text) = match args {
                 ["-l", "-v"] => return Ok((self.list.0, self.list.1.into())),
-                ["-d", distro, "--exec", "pidof", "dockerd"] => (*distro == "Ubuntu", ""),
+                ["-d", distro, "--exec", "sh", ..] => (*distro == "Ubuntu", ""),
                 _ => self.service,
             };
             self.calls.lock().unwrap().push(args.join(" "));

@@ -81,6 +81,9 @@ but works too.
    open `moorage.exe`. If SmartScreen warns: More info → Run anyway.
 4. Pick the distro in Moorage and press Start.
 
+If you also use Docker Desktop, do not enable its WSL integration for a distro that has its own Docker Engine. Moorage
+then shows that distro as stopped, because its Docker socket leads to Docker Desktop.
+
 **Start Docker from Moorage if containers must keep running after you quit it.** WSL shuts down a distro that looks
 idle, even with containers in it. Moorage keeps a distro awake only when Moorage itself started Docker there. If Docker
 was started another way, for example by systemd, the containers stop soon after you quit Moorage and close the distro's
