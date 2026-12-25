@@ -61,9 +61,33 @@ fn failure(status: ExitStatus, stderr: &[u8]) -> DomainError {
     let stderr = String::from_utf8_lossy(stderr);
     let message = stderr.lines().rfind(|line| !line.trim().is_empty());
     DomainError::Command(match message {
-        Some(line) => line.to_string(),
+        Some(line) => log_message(line),
         None => format!("colima failed: {status}"),
     })
+}
+
+/// The `msg` of a logrus line (`time="…" level=fatal msg="…"`), else the line as it is.
+fn log_message(line: &str) -> String {
+    let quoted = line
+        .starts_with("time=")
+        .then(|| line.split_once(" msg=\""))
+        .flatten();
+    if let Some((_, rest)) = quoted {
+        let mut message = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return message,
+                '\\' => message.extend(chars.next().map(|c| match c {
+                    'n' => '\n',
+                    't' => '\t',
+                    other => other,
+                })),
+                c => message.push(c),
+            }
+        }
+    }
+    line.to_string()
 }
 
 /// A new, private, empty file in the temp dir.
@@ -287,6 +311,21 @@ mod tests {
             cli.run("default", VmAction::Start),
             Err(DomainError::Command("boom: no disk".into()))
         );
+    }
+
+    #[test]
+    fn logrus_lines_show_only_the_message() {
+        let line = r#"time="2026-12-25T10:00:00+07:00" level=fatal msg="colima is not running""#;
+        assert_eq!(log_message(line), "colima is not running");
+        let escaped = r#"time="t" level=fatal msg="disk \"a b\" at C:\\x" error="y""#;
+        assert_eq!(log_message(escaped), r#"disk "a b" at C:\x"#);
+        for other in [
+            "boom: no disk",
+            r#"error: msg="kept""#,
+            r#"time="t" level=fatal msg="unterminated"#,
+        ] {
+            assert_eq!(log_message(other), other);
+        }
     }
 
     #[test]

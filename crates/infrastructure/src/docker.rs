@@ -166,20 +166,7 @@ impl DockerRepository for DockerClient {
         let api = self.api().await?;
         let images = api.list_images(None::<bollard::query_parameters::ListImagesOptions>);
         let images = images.await.map_err(map_error)?;
-        Ok(images
-            .into_iter()
-            .map(|image| {
-                let mut tags = image.repo_tags;
-                tags.retain(|tag| tag != "<none>:<none>");
-                ImageSummary {
-                    id: image.id,
-                    dangling: tags.is_empty(),
-                    tags,
-                    size: bytes(Some(image.size)),
-                    created: image.created,
-                }
-            })
-            .collect())
+        Ok(images.into_iter().map(image_summary).collect())
     }
 
     async fn list_volumes(&self) -> Result<Vec<VolumeSummary>> {
@@ -282,6 +269,20 @@ fn http_body(response: &[u8]) -> Result<&[u8]> {
 /// Docker reports sizes as `i64`, with -1 for unknown.
 fn bytes(size: Option<i64>) -> u64 {
     size.and_then(|s| u64::try_from(s).ok()).unwrap_or(0)
+}
+
+/// Dangling as Docker means it: neither a tag nor a digest, `<none>` placeholders aside.
+fn image_summary(image: bollard::models::ImageSummary) -> ImageSummary {
+    let mut tags = image.repo_tags;
+    tags.retain(|tag| tag != "<none>:<none>");
+    let digests = image.repo_digests.iter();
+    ImageSummary {
+        id: image.id,
+        dangling: tags.is_empty() && digests.filter(|d| *d != "<none>@<none>").count() == 0,
+        tags,
+        size: bytes(Some(image.size)),
+        created: image.created,
+    }
 }
 
 fn summary(container: bollard::models::ContainerSummary) -> ContainerSummary {
@@ -415,6 +416,24 @@ mod tests {
         assert_eq!(http_body(ok).unwrap(), b"{}");
         assert!(http_body(b"HTTP/1.0 500 Internal Server Error\r\n\r\n{}").is_err());
         assert!(http_body(b"HTTP/1.0 200 OK\r\n").is_err());
+    }
+
+    #[test]
+    fn only_images_without_tags_and_digests_are_dangling() {
+        let mapped = |tags: &[&str], digests: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();
+            image_summary(bollard::models::ImageSummary {
+                repo_tags: owned(tags),
+                repo_digests: owned(digests),
+                ..Default::default()
+            })
+        };
+        assert!(mapped(&[], &[]).dangling);
+        assert!(mapped(&["<none>:<none>"], &["<none>@<none>"]).dangling);
+        assert!(!mapped(&["a:1"], &[]).dangling);
+        let pulled_by_digest = mapped(&["<none>:<none>"], &["a@sha256:1"]);
+        assert!(!pulled_by_digest.dangling);
+        assert!(pulled_by_digest.tags.is_empty());
     }
 
     #[test]

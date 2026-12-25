@@ -33,9 +33,8 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-w", Quit, None),
             ]);
-            cx.set_menus(
-                [Menu::new("Colimabar").items([MenuItem::action("Quit Colimabar", Quit)])],
-            );
+            cx.set_menus([Menu::new("Tiny Colima Manager")
+                .items([MenuItem::action("Quit Tiny Colima Manager", Quit)])]);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
             let options = WindowOptions {
@@ -46,7 +45,7 @@ fn main() {
                 ))),
                 window_min_size: Some(size(px(1044.), px(420.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Colimabar".into()),
+                    title: Some("Tiny Colima Manager".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

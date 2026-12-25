@@ -1,6 +1,6 @@
 # Tiny Colima Manager
 
-A small native macOS app (`colimabar`) to manage [Colima](https://github.com/abiosoft/colima) and its Docker
+A small native macOS app (executable `colimabar`) to manage [Colima](https://github.com/abiosoft/colima) and its Docker
 containers. Written in Rust with GPUI. No telemetry; it talks to Docker only over the Colima profile's Unix socket.
 
 ## Features
@@ -18,12 +18,13 @@ containers. Written in Rust with GPUI. No telemetry; it talks to Docker only ove
 
 Needs macOS 12 or later, Intel or Apple Silicon, with `colima` and `docker` installed by Homebrew or MacPorts.
 
-1. Open `TinyColimaManager-<version>-universal.dmg` and drag `colimabar` onto `Applications`.
+1. Open `TinyColimaManager-<version>-universal.dmg` and drag `Tiny Colima Manager` onto `Applications`.
+   The DMG's `Read Me First.txt` repeats the steps below.
 2. Open it. The app is ad-hoc signed and **not notarized**, so a downloaded copy is blocked the first time:
    - macOS 15 and later: try to open it once, then go to System Settings → Privacy & Security → **Open Anyway**.
      Right-click → Open no longer works there.
    - macOS 12 to 14: right-click the app → Open.
-   - Any version, in a terminal: `xattr -dr com.apple.quarantine /Applications/colimabar.app`
+   - Any version, in a terminal: `xattr -dr com.apple.quarantine "/Applications/Tiny Colima Manager.app"`
 
 The first container shell makes macOS ask whether the app may control Terminal or iTerm2. If you refused, allow it in
 System Settings → Privacy & Security → Automation. A new build can make macOS ask again, because the ad-hoc signature
@@ -39,7 +40,7 @@ cargo test --workspace                # tests; none touch a real Colima
 cargo test -p infrastructure --test live -- --ignored   # read-only, needs the default profile running
 
 rustup target add x86_64-apple-darwin aarch64-apple-darwin
-./scripts/bundle.sh                   # target/release/colimabar.app, universal
+./scripts/bundle.sh                   # target/release/Tiny Colima Manager.app, universal
 ./scripts/dmg.sh                      # the same, plus a verified DMG in dist/
 ```
 
@@ -64,6 +65,10 @@ The universal binary holds both architectures; a Mac runs one of them. The DMG i
 
 ## Known limits
 
+- `COLIMA_HOME` or `XDG_CONFIG_HOME` set only in a shell profile is not seen when the app is opened from Finder.
+  Workaround: `launchctl setenv COLIMA_HOME /your/path` (or `XDG_CONFIG_HOME`), then reopen the app.
+- A host port held by a macOS process may not be reported as a conflict, and the `localhost` link would then open
+  that other process.
 - The Apple Silicon half is built and signed, but was never run on such a Mac.
 - Never run on a macOS older than 26, nor against a real running Docker, including opening a shell in Terminal.
 - iTerm2 and Ghostty are untested. Ghostty must be 1.2 or later.

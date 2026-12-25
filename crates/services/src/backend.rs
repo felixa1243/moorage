@@ -723,10 +723,13 @@ impl Backend {
         if toasts.len() > MAX_TOASTS {
             toasts.remove(0);
         }
-        self.tasks.spawn(async move {
-            sleep(TOAST_TTL).await;
-            Event::ToastExpired(id)
-        });
+        // An error stays until dismissed, so it cannot be missed.
+        if !is_error {
+            self.tasks.spawn(async move {
+                sleep(TOAST_TTL).await;
+                Event::ToastExpired(id)
+            });
+        }
     }
 }
 

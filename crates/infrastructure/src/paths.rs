@@ -38,12 +38,10 @@ pub fn colima_home(
         return home;
     }
     let dot = user_home.join(".colima");
-    if dot.is_dir() {
-        return dot;
+    match set(xdg_env) {
+        Some(xdg) if !dot.is_dir() => xdg.join("colima"),
+        _ => dot,
     }
-    set(xdg_env)
-        .unwrap_or_else(|| user_home.join(".config"))
-        .join("colima")
 }
 
 pub fn socket_path(colima_home: &Path, profile: &str) -> PathBuf {
@@ -100,11 +98,8 @@ mod tests {
     #[test]
     fn colima_home_precedence() {
         let user = temp_dir("colima_home_precedence");
-        assert_eq!(colima_home(None, None, &user), user.join(".config/colima"));
-        assert_eq!(
-            colima_home(Some(""), Some(""), &user),
-            user.join(".config/colima")
-        );
+        assert_eq!(colima_home(None, None, &user), user.join(".colima"));
+        assert_eq!(colima_home(Some(""), Some(""), &user), user.join(".colima"));
         assert_eq!(
             colima_home(None, Some("/xdg"), &user),
             PathBuf::from("/xdg/colima")

@@ -232,7 +232,12 @@ fn image_row(image: &ImageSummary) -> (String, String) {
     let name = match image.tags.as_slice() {
         [] => {
             let id = image.id.trim_start_matches("sha256:");
-            format!("Dangling {}", id.get(..12).unwrap_or(id))
+            let kind = if image.dangling {
+                "Dangling"
+            } else {
+                "Untagged"
+            };
+            format!("{kind} {}", id.get(..12).unwrap_or(id))
         }
         [tag] => tag.clone(),
         [tag, rest @ ..] => format!("{tag} +{} more", rest.len()),

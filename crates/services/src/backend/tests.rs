@@ -263,7 +263,7 @@ async fn action_error_becomes_toast() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn toasts_keep_newest_three_and_expire() {
+async fn error_toasts_keep_newest_three_until_dismissed() {
     let (mut h, docker) = Harness::running();
     h.until_containers(&["a", "b"]).await;
     for n in 1..=4 {
@@ -285,10 +285,8 @@ async fn toasts_keep_newest_three_and_expire() {
         .map(|t| t.message.clone())
         .collect();
     assert_eq!(messages, ["error 2", "error 3", "error 4"]);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(h.state.borrow().toasts.len(), 3);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(h.state.borrow().toasts.is_empty());
 }
 
 #[tokio::test]
@@ -908,6 +906,19 @@ async fn prune_refreshes_system() {
     let message = &state.toasts[0].message;
     assert_eq!(message, "default: unused volumes pruned, 1.5 MB reclaimed.");
     assert_eq!(*docker.prunes.lock().unwrap(), [PruneKind::Volumes]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn success_toast_expires() {
+    let (mut h, _docker) = Harness::running();
+    h.until_containers(&["a", "b"]).await;
+    h.send(prune("default", PruneKind::Volumes)).await;
+    h.until("toast", |s| s.toasts.iter().any(|t| !t.is_error))
+        .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(h.state.borrow().toasts.len(), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(h.state.borrow().toasts.is_empty());
 }
 
 #[tokio::test]

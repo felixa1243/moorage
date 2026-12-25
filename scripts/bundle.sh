@@ -1,12 +1,12 @@
 #!/bin/bash
-# Builds target/release/colimabar.app for Intel and Apple Silicon.
+# Builds "target/release/Tiny Colima Manager.app" for Intel and Apple Silicon.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET=12.0
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
-app=target/release/colimabar.app
+app="target/release/Tiny Colima Manager.app"
 iconset=target/release/AppIcon.iconset
 
 cargo build --release --locked -p colimabar \

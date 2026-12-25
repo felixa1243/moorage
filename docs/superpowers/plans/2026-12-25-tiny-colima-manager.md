@@ -127,7 +127,7 @@ Domain dependencies: only `async-trait` and `futures-core`.
 pub fn search_dirs(path_env: Option<&str>) -> Vec<PathBuf>;      // PATH entries, then /opt/homebrew/bin, /usr/local/bin, /opt/local/bin, /usr/bin, /bin; deduped
 pub fn find_binary(name: &str, dirs: &[PathBuf]) -> Option<PathBuf>;
 pub fn colima_home(colima_home_env: Option<&str>, xdg_env: Option<&str>, user_home: &Path) -> PathBuf;
-    // $COLIMA_HOME, else ~/.colima if it exists, else $XDG_CONFIG_HOME/colima (default ~/.config/colima)
+    // $COLIMA_HOME, else ~/.colima if it exists, else $XDG_CONFIG_HOME/colima if set and non-empty, else ~/.colima
 pub fn socket_path(colima_home: &Path, profile: &str) -> PathBuf; // <home>/<profile>/docker.sock
 // colima_cli.rs
 pub struct ColimaCli { .. }
@@ -201,7 +201,7 @@ Behaviour:
 - While not Running: every `vm_check` re-check profiles (picks up `colima start` done in a terminal).
 - `Vm(Start)`: set `Starting`, run, then ping until OK or `ready_timeout`, then list containers. `Stop`: set `Stopping`. A VM action while Starting/Stopping is ignored.
 - Commands run as spawned tasks; a slow `colima start` must not delay other commands.
-- Container action: id in `busy` while running; further actions on a busy id are ignored; then refresh. Errors append an error `Toast` (keep the newest 3; auto-expire after 6 s).
+- Container action: id in `busy` while running; further actions on a busy id are ignored; then refresh. Errors append an error `Toast` (keep the newest 3; errors stay until dismissed, others auto-expire after 6 s).
 - A result from a previously selected profile must not overwrite state after `SelectProfile`.
 
 - [ ] Tests with mocks and short `Timing`: `auto_connects_when_running`; `stopped_vm_shows_no_containers`; `missing_colima_is_not_found`; `start_goes_starting_then_running_with_containers`; `slow_vm_start_does_not_block_toast_dismiss`; `busy_container_ignores_duplicate_action` (mock delays; action recorded once); `action_error_becomes_toast`; `vm_dying_clears_containers` (mock starts returning `VmUnreachable` → Stopped, empty, no panic).
@@ -281,7 +281,7 @@ pub fn shell_command(docker: &Path, socket: &Path, container_id: &str) -> Result
 
 **Files:** Create `scripts/bundle.sh`, `scripts/dmg.sh`, `assets/` (app icon), `README.md`, `crates/infrastructure/tests/live.rs`.
 
-- `bundle.sh`: `cargo build --release`, assemble `target/release/colimabar.app` (`Info.plist`: name "Tiny Colima Manager", id `dev.colimabar.app`, `NSHighResolutionCapable`, `LSMinimumSystemVersion` 12.0), ad-hoc `codesign -s -`. No downloads, nothing installed outside `target/`.
+- `bundle.sh`: `cargo build --release`, assemble `target/release/Tiny Colima Manager.app` (`Info.plist`: name "Tiny Colima Manager", id `dev.colimabar.app`, `NSHighResolutionCapable`, `LSMinimumSystemVersion` 12.0), ad-hoc `codesign -s -`. No downloads, nothing installed outside `target/`.
 - App icon: an original simple icon, generated locally (`sips` + `iconutil`), into `Contents/Resources/AppIcon.icns`.
 - Universal build (user request; `aarch64-apple-darwin` target is installed): `bundle.sh` builds `--target x86_64-apple-darwin` and `--target aarch64-apple-darwin`, merges with `lipo`, and signs the result; `lipo -archs` must list `x86_64 arm64`. Report the universal size and the per-arch size against the 20 MB target.
 - `dmg.sh`: runs `bundle.sh`, stages the `.app` plus an `/Applications` symlink, `hdiutil create -format UDZO -volname "Tiny Colima Manager"` → `dist/TinyColimaManager-<version>-universal.dmg` (add `/dist` to `.gitignore`). Verify with `hdiutil verify`, mount read-only, check `codesign --verify --deep`, detach. Nothing installed into `/Applications`.
