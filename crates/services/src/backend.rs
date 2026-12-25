@@ -325,6 +325,9 @@ impl Backend {
                     self.log_buffer.append(entries);
                     self.publish_logs();
                 }
+                if let Some(view) = &mut self.state.logs {
+                    view.ended = !matches!(rest, Ok(Some(_)));
+                }
                 match rest {
                     Ok(Some(stream)) => self.read_logs(stream),
                     // The container listing notices a lost VM and says so.
@@ -352,6 +355,7 @@ impl Backend {
         self.state.logs = Some(LogView {
             container_name,
             lines: Arc::default(),
+            ended: false,
             container_id: id.clone(),
         });
         self.read_logs(containers.logs(&id, LOG_TAIL));

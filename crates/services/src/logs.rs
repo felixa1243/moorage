@@ -94,6 +94,8 @@ pub struct LogView {
     pub container_id: String,
     pub container_name: String,
     pub lines: Arc<Vec<Arc<LogEntry>>>,
+    /// No more lines will come: the container stopped or reading failed.
+    pub ended: bool,
 }
 
 /// Compares `lines` by identity: the backend compares its state after every event, and the text
@@ -102,6 +104,7 @@ impl PartialEq for LogView {
     fn eq(&self, other: &Self) -> bool {
         self.container_id == other.container_id
             && self.container_name == other.container_name
+            && self.ended == other.ended
             && Arc::ptr_eq(&self.lines, &other.lines)
     }
 }

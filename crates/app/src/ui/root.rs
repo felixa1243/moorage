@@ -67,10 +67,9 @@ impl RootView {
             while updates.changed().await.is_ok() {
                 let state = updates.borrow_and_update().clone();
                 let updated = this.update(cx, |this, cx| {
-                    let logs_changed = this.state.logs != state.logs;
-                    this.state = state;
-                    if logs_changed {
-                        this.refresh_logs();
+                    let old = std::mem::replace(&mut this.state, state);
+                    if this.state.logs != old.logs {
+                        this.logs_changed(old.logs.as_ref());
                     }
                     cx.notify();
                 });

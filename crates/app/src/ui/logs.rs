@@ -1,10 +1,13 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use domain::{LogEntry, LogSource};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ListHorizontalSizingBehavior,
-    ParentElement as _, Pixels, Styled as _, UniformListScrollHandle, Window, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
+    IntoElement, ListHorizontalSizingBehavior, ParentElement as _, Pixels, Point, ScrollEvent,
+    Size, Styled as _, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
@@ -12,7 +15,7 @@ use gpui_component::{
     clipboard::Clipboard,
     h_flex,
     input::{Input, InputState},
-    scroll::{ScrollableElement as _, ScrollbarAxis},
+    scroll::{ScrollableElement as _, ScrollbarAxis, ScrollbarHandle},
     switch::Switch,
     v_flex,
 };
@@ -32,9 +35,45 @@ pub(super) struct LogPanel {
     visible: Vec<Arc<LogEntry>>,
     /// Index of the line that sets the width of the list.
     widest: Option<usize>,
-    scroll: UniformListScrollHandle,
+    scroll: LogScroll,
     timestamps: bool,
-    follow: bool,
+}
+
+/// Scrolling up, with the wheel or the scrollbar, turns `follow` off.
+#[derive(Clone)]
+struct LogScroll {
+    list: UniformListScrollHandle,
+    follow: Rc<Cell<bool>>,
+}
+
+impl LogScroll {
+    fn scrolled_up(&self) {
+        self.follow.set(false);
+        // A jump to the bottom may be waiting for the next frame.
+        self.list.0.borrow_mut().deferred_scroll_to_item = None;
+    }
+}
+
+/// `set_offset` is called for the user only: the scrollbar uses this handle, the panel uses `list`.
+impl ScrollbarHandle for LogScroll {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.list.offset()
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        if offset.y > self.offset().y {
+            self.scrolled_up();
+        }
+        self.list.set_offset(offset);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.list.content_size()
+    }
 }
 
 impl LogPanel {
@@ -45,9 +84,11 @@ impl LogPanel {
             filter: LogFilter::new(""),
             visible: Vec::new(),
             widest: None,
-            scroll: UniformListScrollHandle::new(),
+            scroll: LogScroll {
+                list: UniformListScrollHandle::new(),
+                follow: Rc::new(Cell::new(true)),
+            },
             timestamps: false,
-            follow: true,
         }
     }
 
@@ -99,11 +140,36 @@ fn shown(message: &str) -> String {
 impl RootView {
     pub(super) fn filter_logs(&mut self, cx: &App) {
         self.logs.filter = LogFilter::new(&self.logs.input.read(cx).value());
-        self.refresh_logs();
+        self.apply_filter();
+        if self.logs.scroll.follow.get() {
+            self.logs.scroll.list.scroll_to_bottom();
+        } else {
+            self.logs.scroll.list.set_offset(Point::default());
+        }
     }
 
-    /// Call when the lines or the filter change: too slow to run on every frame.
-    pub(super) fn refresh_logs(&mut self) {
+    pub(super) fn logs_changed(&mut self, old: Option<&LogView>) {
+        let id = |view: &LogView| view.container_id.clone();
+        let opened = self.state.logs.as_ref().map(id);
+        if opened.is_some() && opened != old.map(id) {
+            self.logs.scroll.follow.set(true);
+        }
+        let old = self.apply_filter();
+        let panel = &self.logs;
+        if panel.scroll.follow.get() {
+            panel.scroll.list.scroll_to_bottom();
+        } else if let Some(first) = panel.visible.first() {
+            // A full buffer drops its oldest lines: move along, so the text being read stays put.
+            let dropped = old.iter().position(|line| Arc::ptr_eq(line, first));
+            let mut offset = panel.scroll.list.offset();
+            offset.y = (offset.y + ROW_HEIGHT * dropped.unwrap_or(0)).min(px(0.));
+            panel.scroll.list.set_offset(offset);
+        }
+    }
+
+    /// Call when the lines or the filter change: too slow to run on every frame. Returns the lines
+    /// visible before.
+    fn apply_filter(&mut self) -> Vec<Arc<LogEntry>> {
         let panel = &mut self.logs;
         let lines = self.state.logs.iter().flat_map(|view| view.lines.iter());
         let visible: Vec<_> = lines
@@ -112,18 +178,7 @@ impl RootView {
             .collect();
         // Bytes, close enough to the width in a monospace font.
         panel.widest = (0..visible.len()).max_by_key(|&i| visible[i].message.len());
-        if panel.follow {
-            panel.scroll.scroll_to_bottom();
-        } else if let Some(first) = visible.first() {
-            // A full buffer drops its oldest lines: move along, so the text being read stays put.
-            let mut old = panel.visible.iter();
-            let dropped = old.position(|line| Arc::ptr_eq(line, first)).unwrap_or(0);
-            let handle = panel.scroll.0.borrow().base_handle.clone();
-            let mut offset = handle.offset();
-            offset.y = (offset.y + ROW_HEIGHT * dropped).min(px(0.));
-            handle.set_offset(offset);
-        }
-        panel.visible = visible;
+        std::mem::replace(&mut panel.visible, visible)
     }
 
     pub(super) fn log_panel(&self, view: &LogView, cx: &mut Context<Self>) -> impl IntoElement {
@@ -163,11 +218,11 @@ impl RootView {
                 Switch::new("follow")
                     .label("Auto-Follow")
                     .small()
-                    .checked(panel.follow)
+                    .checked(panel.scroll.follow.get())
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        this.logs.follow = *on;
+                        this.logs.scroll.follow.set(*on);
                         if *on {
-                            this.logs.scroll.scroll_to_bottom();
+                            this.logs.scroll.list.scroll_to_bottom();
                         }
                         cx.notify();
                     })),
@@ -193,7 +248,12 @@ impl RootView {
             );
 
         let lines = if view.lines.is_empty() {
-            empty_state("No log lines", "New lines appear here.").into_any_element()
+            let hint = if view.ended {
+                "The log has ended."
+            } else {
+                "New lines appear here."
+            };
+            empty_state("No log lines", hint).into_any_element()
         } else if panel.visible.is_empty() {
             empty_state("No matching lines", "Change or clear the filter.").into_any_element()
         } else {
@@ -214,8 +274,17 @@ impl RootView {
                 .pb_3()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
-                .child(rows.track_scroll(&panel.scroll).size_full())
+                .child(rows.track_scroll(&panel.scroll.list).size_full())
                 .scrollbar(&panel.scroll, ScrollbarAxis::Both)
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    // The list ignores the smaller axis of a diagonal swipe.
+                    let up = delta.y > px(0.) && delta.y >= delta.x.abs();
+                    if up && this.logs.scroll.list.is_scrollable() {
+                        this.logs.scroll.scrolled_up();
+                        cx.notify();
+                    }
+                }))
                 .into_any_element()
         };
         v_flex()
@@ -235,6 +304,19 @@ impl RootView {
                 )
             })
             .child(div().flex_1().min_h_0().child(lines))
+            .when(view.ended, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Log ended, click Logs to reopen"),
+                )
+            })
     }
 }
 

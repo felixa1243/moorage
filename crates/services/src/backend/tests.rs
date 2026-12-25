@@ -640,6 +640,30 @@ async fn ended_log_keeps_its_lines() {
 }
 
 #[tokio::test]
+async fn log_is_marked_ended_until_reopened() {
+    let ended = |s: &AppState| s.logs.as_ref().is_some_and(|l| l.ended);
+    for error in [None, Some(command_error("log broke"))] {
+        let (mut h, docker) = Harness::running();
+        let log = script_log(&docker, "a");
+        h.until_containers(&["a", "b"]).await;
+        h.send(Command::OpenLogs("a".into())).await;
+        log.send(Ok(log_line("one"))).unwrap();
+        let state = h.until("line", |s| messages(s) == ["one"]).await;
+        assert!(!ended(&state));
+        if let Some(error) = error {
+            log.send(Err(error)).unwrap();
+        }
+        drop(log);
+        let state = h.until("ended", ended).await;
+        assert_eq!(messages(&state), ["one"]);
+
+        let _log = script_log(&docker, "a");
+        h.send(Command::OpenLogs("a".into())).await;
+        h.until("reopened", |s| s.logs.is_some() && !ended(s)).await;
+    }
+}
+
+#[tokio::test]
 async fn opening_other_logs_replaces_stream() {
     let (mut h, docker) = Harness::running();
     let (a, b) = (script_log(&docker, "a"), script_log(&docker, "b"));
