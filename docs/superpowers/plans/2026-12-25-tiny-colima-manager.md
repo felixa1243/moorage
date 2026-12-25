@@ -6,7 +6,7 @@
 
 **Architecture:** Cargo workspace with one crate per layer, so the dependency rule is enforced by `Cargo.toml`: `app (ui) → services → domain ← infrastructure`. `app` also depends on `infrastructure`, only in `main.rs`, to wire adapters. Services run on one dedicated Tokio thread, receive `Command`s over a bounded channel and publish immutable snapshots over `tokio::sync::watch`.
 
-**Tech Stack:** Rust (edition 2024, toolchain 1.101), `gpui =0.3.0`, `gpui_platform =0.3.0` (feature `font-kit`), `gpui-component =1.1.0`, `bollard 0.22`, `tokio 1`, `async-trait`, `futures-core`/`futures-util`, `serde`/`serde_json`, `regex`.
+**Tech Stack:** Rust (edition 2024, toolchain 1.101), `gpui =0.3.0`, `gpui_platform =0.3.0` (features `font-kit`, `runtime_shaders`: the Metal Toolchain is not installed), `gpui-component =1.1.0`, `bollard 0.22`, `tokio 1`, `async-trait`, `futures-core`/`futures-util`, `serde`/`serde_json`, `regex`.
 
 **Spec:** `product_requirements_document_prd_tiny_colima_manager.md`
 
@@ -277,12 +277,16 @@ pub fn shell_command(docker: &Path, socket: &Path, container_id: &str) -> Result
 
 ---
 
-### Task 8: Packaging and measurements
+### Task 8: Packaging, DMG and measurements
 
-**Files:** Create `scripts/bundle.sh`, `README.md`, `crates/infrastructure/tests/live.rs`.
+**Files:** Create `scripts/bundle.sh`, `scripts/dmg.sh`, `assets/` (app icon), `README.md`, `crates/infrastructure/tests/live.rs`.
 
 - `bundle.sh`: `cargo build --release`, assemble `target/release/colimabar.app` (`Info.plist`: name "Tiny Colima Manager", id `dev.colimabar.app`, `NSHighResolutionCapable`, `LSMinimumSystemVersion` 12.0), ad-hoc `codesign -s -`. No downloads, nothing installed outside `target/`.
+- App icon: an original simple icon, generated locally (`sips` + `iconutil`), into `Contents/Resources/AppIcon.icns`.
+- `dmg.sh`: runs `bundle.sh`, stages the `.app` plus an `/Applications` symlink, `hdiutil create -format UDZO -volname "Tiny Colima Manager"` → `dist/TinyColimaManager-<version>-<arch>.dmg` (add `/dist` to `.gitignore`). Verify with `hdiutil verify`, mount read-only, check `codesign --verify --deep`, detach. Nothing installed into `/Applications`.
+- The bundled app must start from Finder-like minimal env: `env -i HOME="$HOME" <app binary>`.
+- README states: ad-hoc signed, not notarized, so another Mac needs right-click → Open (or `xattr -dr com.apple.quarantine`).
 - `live.rs`: `#[ignore]` read-only test (ping + list) against the default profile socket.
 - README: build, run, bundle, features, and a measured table (binary size, idle RSS via `ps -o rss=` and `footprint`, startup: time to first render printed when `COLIMABAR_TRACE=1`) against the PRD targets, stating misses plainly.
 
-- [ ] `./scripts/bundle.sh` succeeds; `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` pass; commit.
+- [ ] `./scripts/dmg.sh` produces a verified DMG; `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` pass; commit.
