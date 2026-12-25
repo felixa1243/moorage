@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
+use crate::vm::join_error;
 use crate::{AppState, ContainerService, Toast, VmService};
 
 const MAX_TOASTS: usize = 3;
@@ -38,6 +39,8 @@ pub struct Timing {
     pub vm_check: Duration,
     /// How long Docker may take to answer after a VM start.
     pub ready_timeout: Duration,
+    /// Limit for connecting and for listing containers; slower counts as unreachable.
+    pub docker_timeout: Duration,
 }
 
 impl Default for Timing {
@@ -46,6 +49,7 @@ impl Default for Timing {
             poll: Duration::from_secs(3),
             vm_check: Duration::from_secs(10),
             ready_timeout: Duration::from_secs(60),
+            docker_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -96,8 +100,12 @@ pub async fn run(
         vm: VmService::new(deps.colima),
         connector: deps.docker,
         ready_timeout: timing.ready_timeout,
+        docker_timeout: timing.docker_timeout,
         state: AppState::default(),
         containers: None,
+        unreachable: false,
+        docker_error: None,
+        profiles_error: None,
         vm_ops: BTreeMap::new(),
         next_toast: 0,
         tasks: JoinSet::new(),
@@ -114,9 +122,13 @@ pub async fn run(
             Some(Ok(event)) = backend.tasks.join_next() => backend.event(event),
             Some(Ok(event)) = backend.profile_task.join_next() => backend.event(event),
             Some(Ok(event)) = backend.docker_task.join_next() => backend.event(event),
-            _ = poll.tick(), if backend.containers.is_some() => {
-                if backend.docker_task.is_empty() {
+            _ = poll.tick(), if backend.containers.is_some() || backend.unreachable => {
+                if !backend.docker_task.is_empty() {
+                    // Still busy with the previous one.
+                } else if backend.containers.is_some() {
                     backend.refresh_containers();
+                } else {
+                    backend.sync_vm();
                 }
             }
             _ = vm_check.tick(), if backend.containers.is_none() => {
@@ -158,9 +170,15 @@ struct Backend {
     vm: VmService,
     connector: Arc<dyn DockerConnector>,
     ready_timeout: Duration,
+    docker_timeout: Duration,
     state: AppState,
     /// `Some` while connected to the selected profile.
     containers: Option<ContainerService>,
+    /// Docker of the selected profile did not answer; shown as `Stopped` until it does.
+    unreachable: bool,
+    /// The last background errors, so one that repeats on every check is not shown again.
+    docker_error: Option<DomainError>,
+    profiles_error: Option<DomainError>,
     /// Profiles with a VM action in progress: `Starting` or `Stopping`.
     vm_ops: BTreeMap<String, VmStatus>,
     next_toast: u64,
@@ -182,8 +200,7 @@ impl Backend {
             Command::SelectProfile(name) => {
                 let known = self.state.profiles.iter().any(|p| p.name == name);
                 if known && name != self.state.selected {
-                    self.disconnect();
-                    self.state.selected = name;
+                    self.select(name);
                     self.sync_vm();
                     self.refresh_profiles();
                 }
@@ -195,7 +212,9 @@ impl Backend {
                 };
                 if self.state.busy.insert(id.clone()) {
                     self.tasks.spawn(async move {
-                        let result = containers.act(&id, action).await;
+                        let target = id.clone();
+                        let act = async move { containers.act(&target, action).await };
+                        let result = catch_panic(act).await;
                         Event::ContainerDone { id, result }
                     });
                 }
@@ -209,17 +228,32 @@ impl Backend {
             Event::Profiles(profiles) => self.apply_profiles(profiles),
             Event::Connected(Ok((service, containers))) => {
                 self.containers = Some(service);
+                self.unreachable = false;
+                self.docker_error = None;
+                self.state.containers = Arc::new(containers);
+                self.sync_vm();
+            }
+            Event::Containers(Ok(containers)) => {
+                self.docker_error = None;
                 self.state.containers = Arc::new(containers);
             }
-            // The next `vm_check` tries again.
-            Event::Connected(Err(error)) => self.error_toast(error),
-            Event::Containers(Ok(containers)) => self.state.containers = Arc::new(containers),
-            Event::Containers(Err(DomainError::VmUnreachable(_))) => {
-                self.set_status(&self.state.selected.clone(), VmStatus::Stopped);
-                self.sync_vm();
-                self.refresh_profiles();
+            Event::Connected(Err(DomainError::VmUnreachable(_)))
+            | Event::Containers(Err(DomainError::VmUnreachable(_))) => {
+                let was_connected = self.containers.is_some();
+                self.disconnect();
+                self.unreachable = true;
+                // Not `sync_vm`, which would reconnect at once: `poll` sets the pace.
+                self.state.vm = VmStatus::Stopped;
+                if was_connected {
+                    self.refresh_profiles();
+                }
             }
-            Event::Containers(Err(error)) => self.error_toast(error),
+            Event::Connected(Err(error)) | Event::Containers(Err(error)) => {
+                if self.docker_error.as_ref() != Some(&error) {
+                    self.docker_error = Some(error.clone());
+                    self.error_toast(error);
+                }
+            }
             Event::ContainerDone { id, result } => {
                 self.state.busy.remove(&id);
                 if let Err(error) = result {
@@ -233,7 +267,10 @@ impl Backend {
                 result,
                 profiles,
             } => {
-                self.vm_ops.remove(&profile);
+                let during = self.vm_ops.remove(&profile);
+                if profile == self.state.selected && during == Some(VmStatus::Starting) {
+                    self.unreachable = result.is_err();
+                }
                 self.set_status(&profile, status);
                 if let Err(error) = result {
                     self.error_toast(error);
@@ -270,11 +307,14 @@ impl Backend {
                 Err(_) => VmStatus::Stopped,
             };
             if result.is_ok() && !stop {
-                let ready = wait_ready(&vm, &*connector, &profile);
-                result = timeout(limit, ready).await.map_err(|_| {
-                    let seconds = limit.as_secs();
-                    DomainError::Command(format!("Docker was not ready after {seconds} s."))
-                });
+                let ready = timeout(limit, wait_ready(vm.clone(), connector, profile.clone()));
+                result = catch_panic(async move {
+                    ready.await.map_err(|_| {
+                        let seconds = limit.as_secs();
+                        DomainError::Command(format!("Docker was not ready after {seconds} s."))
+                    })
+                })
+                .await;
             }
             Event::VmDone {
                 profile,
@@ -294,24 +334,25 @@ impl Backend {
 
     fn refresh_containers(&mut self) {
         if let Some(containers) = self.containers.clone() {
+            let limit = self.docker_timeout;
             self.docker_task = JoinSet::new();
-            self.docker_task
-                .spawn(async move { Event::Containers(containers.list().await) });
+            self.docker_task.spawn(async move {
+                Event::Containers(or_unreachable(limit, containers.list()).await)
+            });
         }
     }
 
     fn apply_profiles(&mut self, result: Result<Vec<ColimaProfile>>) {
         match result {
             Ok(profiles) => {
+                self.profiles_error = None;
                 let selected = &self.state.selected;
                 let gone = !profiles.iter().any(|p| p.name == *selected)
                     && !self.vm_ops.contains_key(selected);
                 if gone {
-                    self.disconnect();
                     let default = profiles.iter().find(|p| p.name == "default");
-                    self.state.selected = default
-                        .or(profiles.first())
-                        .map_or_else(|| "default".into(), |p| p.name.clone());
+                    let name = default.or(profiles.first()).map(|p| p.name.clone());
+                    self.select(name.unwrap_or_else(|| "default".into()));
                 }
                 self.state.profiles = profiles;
                 self.sync_vm();
@@ -323,7 +364,10 @@ impl Backend {
             }
             Err(error) => {
                 self.sync_vm();
-                self.error_toast(error);
+                if self.profiles_error.as_ref() != Some(&error) {
+                    self.profiles_error = Some(error.clone());
+                    self.error_toast(error);
+                }
             }
         }
     }
@@ -349,11 +393,23 @@ impl Backend {
         let Some(socket) = running.map(|p| p.socket_path.clone()) else {
             return self.disconnect();
         };
+        if self.unreachable {
+            self.state.vm = VmStatus::Stopped;
+        }
         if self.containers.is_none() && self.docker_task.is_empty() {
             let connector = self.connector.clone();
-            self.docker_task
-                .spawn(async move { Event::Connected(connect(&*connector, &socket).await) });
+            let limit = self.docker_timeout;
+            self.docker_task.spawn(async move {
+                Event::Connected(or_unreachable(limit, connect(&*connector, &socket)).await)
+            });
         }
+    }
+
+    fn select(&mut self, name: String) {
+        self.disconnect();
+        self.unreachable = false;
+        self.docker_error = None;
+        self.state.selected = name;
     }
 
     /// Drops everything that belongs to the current connection, including results on their way.
@@ -377,7 +433,7 @@ impl Backend {
         self.next_toast += 1;
         let message = error.to_string();
         let toasts = &mut self.state.toasts;
-        // An error that repeats on every poll shows once.
+        // A repeated error replaces its older toast.
         toasts.retain(|t| t.message != message);
         toasts.push(Toast {
             id,
@@ -394,6 +450,20 @@ impl Backend {
     }
 }
 
+/// A frozen socket accepts the request and never answers.
+async fn or_unreachable<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(DomainError::VmUnreachable("Docker did not answer".into())))
+}
+
+/// Turns a panic into an error, so the caller still reports that the work is over.
+async fn catch_panic(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+    tokio::spawn(work)
+        .await
+        .unwrap_or_else(|error| Err(join_error(error)))
+}
+
 async fn connect(
     connector: &dyn DockerConnector,
     socket: &Path,
@@ -406,7 +476,7 @@ async fn connect(
 }
 
 /// Returns once Docker answers; the caller sets the time limit.
-async fn wait_ready(vm: &VmService, connector: &dyn DockerConnector, name: &str) {
+async fn wait_ready(vm: VmService, connector: Arc<dyn DockerConnector>, name: String) {
     let mut socket = None;
     loop {
         if socket.is_none() {

@@ -5,6 +5,15 @@ use crate::testing::*;
 
 const SLOW: Duration = Duration::from_millis(200);
 
+fn fast() -> Timing {
+    Timing {
+        poll: Duration::from_millis(20),
+        vm_check: Duration::from_millis(20),
+        ready_timeout: SLOW,
+        docker_timeout: SLOW * 10,
+    }
+}
+
 struct Harness {
     colima: Arc<MockColima>,
     connector: Arc<MockConnector>,
@@ -15,12 +24,7 @@ struct Harness {
 impl Harness {
     /// The `default` profile has containers `b` and `a`.
     fn new(profiles: Result<Vec<ColimaProfile>>) -> (Self, Arc<MockDocker>) {
-        let timing = Timing {
-            poll: Duration::from_millis(20),
-            vm_check: Duration::from_millis(20),
-            ready_timeout: SLOW,
-        };
-        Self::with_timing(profiles, timing)
+        Self::with_timing(profiles, fast())
     }
 
     fn with_timing(
@@ -70,6 +74,16 @@ impl Harness {
         match tokio::time::timeout(Duration::from_secs(20), wait).await {
             Ok(state) => state.expect("backend stopped").clone(),
             Err(_) => panic!("never happened: {what}"),
+        }
+    }
+
+    /// Checks every state published during the next `SLOW`.
+    async fn stays(&mut self, what: &str, ok: impl Fn(&AppState) -> bool) {
+        let deadline = tokio::time::Instant::now() + SLOW;
+        assert!(ok(&self.state.borrow_and_update()), "not {what}");
+        while let Ok(changed) = tokio::time::timeout_at(deadline, self.state.changed()).await {
+            changed.unwrap();
+            assert!(ok(&self.state.borrow_and_update()), "not {what}");
         }
     }
 
@@ -349,4 +363,121 @@ async fn spawn_publishes_from_its_own_thread() {
     let connected = handle.state.wait_for(|s| ids(s) == ["a"]);
     let result = tokio::time::timeout(Duration::from_secs(20), connected).await;
     assert!(result.is_ok_and(|r| r.is_ok()));
+}
+
+fn unreachable<T>() -> Result<T> {
+    Err(DomainError::VmUnreachable("gone".into()))
+}
+
+#[tokio::test]
+async fn unreachable_docker_is_stopped_without_toasts_and_retried_at_poll_speed() {
+    let timing = Timing {
+        vm_check: Duration::from_secs(3600),
+        ..fast()
+    };
+    let profiles = Ok(vec![profile("default", VmStatus::Running)]);
+    let (mut h, docker) = Harness::with_timing(profiles, timing);
+    *docker.ping.lock().unwrap() = unreachable();
+    h.until("stopped", |s| {
+        !s.profiles.is_empty() && s.vm == VmStatus::Stopped
+    })
+    .await;
+    h.stays("quietly stopped", |s| {
+        s.vm == VmStatus::Stopped && s.toasts.is_empty()
+    })
+    .await;
+    *docker.ping.lock().unwrap() = Ok(());
+    let state = h.until_containers(&["a", "b"]).await;
+    assert_eq!(state.vm, VmStatus::Running);
+}
+
+#[tokio::test]
+async fn unreachable_containers_do_not_flap_back_to_running() {
+    let (mut h, docker) = Harness::running();
+    h.until_containers(&["a", "b"]).await;
+    *docker.containers.lock().unwrap() = unreachable();
+    h.until("stopped", |s| s.vm == VmStatus::Stopped).await;
+    // Profile checks keep saying Running.
+    h.stays("quietly stopped", |s| {
+        s.vm == VmStatus::Stopped && s.containers.is_empty() && s.toasts.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_while_unreachable_goes_from_starting_to_running() {
+    let (mut h, docker) = Harness::running();
+    *docker.ping.lock().unwrap() = unreachable();
+    h.until("stopped", |s| {
+        !s.profiles.is_empty() && s.vm == VmStatus::Stopped
+    })
+    .await;
+    *h.colima.run_delay.lock().unwrap() = SLOW;
+    h.send(Command::Vm(VmAction::Start)).await;
+    h.until("starting", |s| s.vm == VmStatus::Starting).await;
+    *docker.ping.lock().unwrap() = Ok(());
+    let state = h.until("done", |s| s.vm != VmStatus::Starting).await;
+    assert_eq!(state.vm, VmStatus::Running);
+    h.until_containers(&["a", "b"]).await;
+}
+
+#[tokio::test]
+async fn frozen_docker_is_stopped() {
+    let timing = Timing {
+        docker_timeout: SLOW / 4,
+        ..fast()
+    };
+    let profiles = Ok(vec![profile("default", VmStatus::Running)]);
+    let (mut h, docker) = Harness::with_timing(profiles, timing);
+    h.until_containers(&["a", "b"]).await;
+    *docker.list_delay.lock().unwrap() = Duration::from_secs(3600);
+    let state = h.until("stopped", |s| s.vm == VmStatus::Stopped).await;
+    assert!(state.containers.is_empty());
+    // Reconnecting freezes as well, and must time out too.
+    h.stays("stopped", |s| s.vm == VmStatus::Stopped).await;
+    *docker.list_delay.lock().unwrap() = Duration::ZERO;
+    h.until_containers(&["a", "b"]).await;
+}
+
+#[tokio::test]
+async fn repeated_background_error_toasts_once() {
+    let (mut h, docker) = Harness::running();
+    h.until_containers(&["a", "b"]).await;
+    for _ in 0..2 {
+        *docker.containers.lock().unwrap() = Err(DomainError::Docker("broken".into()));
+        let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+        h.send(Command::DismissToast(state.toasts[0].id)).await;
+        h.until("dismissed", |s| s.toasts.is_empty()).await;
+        h.stays("quiet", |s| s.toasts.is_empty()).await;
+        // Success resets it: the second round toasts again.
+        *docker.containers.lock().unwrap() = Ok(vec![container("c")]);
+        h.until_containers(&["c"]).await;
+        *docker.containers.lock().unwrap() = Ok(Vec::new());
+        h.until_containers(&[]).await;
+    }
+}
+
+#[tokio::test]
+async fn repeated_colima_list_error_toasts_once() {
+    let (mut h, _) = Harness::new(Err(command_error("bad config")));
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    h.send(Command::DismissToast(state.toasts[0].id)).await;
+    h.until("dismissed", |s| s.toasts.is_empty()).await;
+    h.stays("quiet", |s| s.toasts.is_empty()).await;
+}
+
+#[tokio::test]
+async fn panicked_action_does_not_stay_busy() {
+    let (mut h, docker) = Harness::running();
+    h.until_containers(&["a", "b"]).await;
+    // A poisoned lock makes the mock panic.
+    let poison = docker.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poison.action_result.lock();
+        panic!("poison");
+    })
+    .join();
+    h.act("a").await;
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert!(state.busy.is_empty());
 }

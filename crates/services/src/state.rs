@@ -24,6 +24,8 @@ pub struct SystemSnapshot {
 pub struct AppState {
     pub profiles: Vec<ColimaProfile>,
     pub selected: String,
+    /// Of the selected profile. `Stopped` when Docker is unreachable, even if `profiles`, which
+    /// holds what Colima reports, still says `Running`.
     pub vm: VmStatus,
     pub containers: Arc<Vec<ContainerSummary>>,
     /// Ids of containers with an action in progress.

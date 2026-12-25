@@ -47,7 +47,7 @@ impl VmService {
     }
 }
 
-fn join_error(error: JoinError) -> DomainError {
+pub(crate) fn join_error(error: JoinError) -> DomainError {
     DomainError::Command(error.to_string())
 }
 
