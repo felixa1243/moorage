@@ -1,0 +1,178 @@
+//! In-memory ports. Set the public fields to script behaviour, read them to see what was called.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use domain::*;
+
+pub fn container(id: &str) -> ContainerSummary {
+    ContainerSummary {
+        id: id.into(),
+        name: id.into(),
+        image: "image".into(),
+        status: ContainerStatus::Running,
+        status_text: "Up".into(),
+        ports: Vec::new(),
+        created: 0,
+        compose_project: None,
+    }
+}
+
+/// Its socket path is the profile name.
+pub fn profile(name: &str, status: VmStatus) -> ColimaProfile {
+    ColimaProfile {
+        name: name.into(),
+        status,
+        socket_path: name.into(),
+    }
+}
+
+pub struct MockDocker {
+    pub ping: Mutex<Result<()>>,
+    pub containers: Mutex<Result<Vec<ContainerSummary>>>,
+    pub list_delay: Mutex<Duration>,
+    pub action_result: Mutex<Result<()>>,
+    pub action_delay: Mutex<Duration>,
+    pub actions: Mutex<Vec<(String, ContainerAction)>>,
+}
+
+impl MockDocker {
+    pub fn new(ids: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            ping: Mutex::new(Ok(())),
+            containers: Mutex::new(Ok(ids.iter().map(|id| container(id)).collect())),
+            list_delay: Mutex::default(),
+            action_result: Mutex::new(Ok(())),
+            action_delay: Mutex::default(),
+            actions: Mutex::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl DockerRepository for MockDocker {
+    async fn ping(&self) -> Result<()> {
+        self.ping.lock().unwrap().clone()
+    }
+
+    async fn list_containers(&self) -> Result<Vec<ContainerSummary>> {
+        let result = self.containers.lock().unwrap().clone();
+        let delay = *self.list_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        result
+    }
+
+    async fn inspect_container(&self, id: &str) -> Result<ContainerDetail> {
+        Err(DomainError::NotFound(id.into()))
+    }
+
+    async fn container_action(&self, id: &str, action: ContainerAction) -> Result<()> {
+        self.actions.lock().unwrap().push((id.into(), action));
+        let delay = *self.action_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        self.action_result.lock().unwrap().clone()
+    }
+
+    fn logs(&self, _id: &str, _tail: usize) -> LogStream {
+        Box::pin(futures_util::stream::empty())
+    }
+
+    async fn list_images(&self) -> Result<Vec<ImageSummary>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_volumes(&self) -> Result<Vec<VolumeSummary>> {
+        Ok(Vec::new())
+    }
+
+    async fn disk_usage(&self) -> Result<DiskUsage> {
+        Ok(DiskUsage {
+            images: 0,
+            containers: 0,
+            volumes: 0,
+        })
+    }
+
+    async fn prune(&self, _kind: PruneKind) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+/// Unknown sockets are unreachable.
+#[derive(Default)]
+pub struct MockConnector {
+    pub dockers: Mutex<HashMap<PathBuf, Arc<MockDocker>>>,
+}
+
+impl DockerConnector for MockConnector {
+    fn connect(&self, socket: &Path) -> Result<Arc<dyn DockerRepository>> {
+        match self.dockers.lock().unwrap().get(socket) {
+            Some(docker) => Ok(docker.clone()),
+            None => Err(DomainError::VmUnreachable("no socket".into())),
+        }
+    }
+}
+
+/// A successful `run` updates the status of the profile.
+pub struct MockColima {
+    pub profiles: Mutex<Result<Vec<ColimaProfile>>>,
+    pub run_result: Mutex<Result<()>>,
+    pub run_delay: Mutex<Duration>,
+    pub runs: Mutex<Vec<(String, VmAction)>>,
+}
+
+impl MockColima {
+    pub fn new(profiles: Result<Vec<ColimaProfile>>) -> Arc<Self> {
+        Arc::new(Self {
+            profiles: Mutex::new(profiles),
+            run_result: Mutex::new(Ok(())),
+            run_delay: Mutex::default(),
+            runs: Mutex::default(),
+        })
+    }
+}
+
+impl ColimaRepository for MockColima {
+    fn list_profiles(&self) -> Result<Vec<ColimaProfile>> {
+        self.profiles.lock().unwrap().clone()
+    }
+
+    fn run(&self, name: &str, action: VmAction) -> Result<()> {
+        self.runs
+            .lock()
+            .unwrap()
+            .push((name.into(), action.clone()));
+        let delay = *self.run_delay.lock().unwrap();
+        std::thread::sleep(delay);
+        self.run_result.lock().unwrap().clone()?;
+        let status = match action {
+            VmAction::Stop => VmStatus::Stopped,
+            VmAction::Start | VmAction::Restart => VmStatus::Running,
+        };
+        if let Ok(profiles) = self.profiles.lock().unwrap().as_mut() {
+            profiles.retain(|p| p.name != name);
+            profiles.push(profile(name, status));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct MockTerminal {
+    pub opened: Mutex<Vec<(Terminal, PathBuf, String)>>,
+}
+
+impl TerminalLauncher for MockTerminal {
+    fn available(&self) -> Vec<Terminal> {
+        vec![Terminal::TerminalApp]
+    }
+
+    fn open_shell(&self, terminal: Terminal, socket: &Path, container_id: &str) -> Result<()> {
+        let call = (terminal, socket.into(), container_id.into());
+        self.opened.lock().unwrap().push(call);
+        Ok(())
+    }
+}

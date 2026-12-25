@@ -1,0 +1,429 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use domain::{
+    ColimaProfile, ColimaRepository, ContainerAction, ContainerSummary, DockerConnector,
+    DomainError, Result, TerminalLauncher, VmAction, VmStatus,
+};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+
+use crate::{AppState, ContainerService, Toast, VmService};
+
+const MAX_TOASTS: usize = 3;
+const TOAST_TTL: Duration = Duration::from_secs(6);
+const READY_RETRY: Duration = Duration::from_millis(500);
+
+pub enum Command {
+    Refresh,
+    SelectProfile(String),
+    Vm(VmAction),
+    Container { id: String, action: ContainerAction },
+    DismissToast(u64),
+}
+
+pub struct Deps {
+    pub colima: Arc<dyn ColimaRepository>,
+    pub docker: Arc<dyn DockerConnector>,
+    pub terminal: Arc<dyn TerminalLauncher>,
+}
+
+pub struct Timing {
+    /// Between container listings while connected.
+    pub poll: Duration,
+    /// Between profile checks while not connected.
+    pub vm_check: Duration,
+    /// How long Docker may take to answer after a VM start.
+    pub ready_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(3),
+            vm_check: Duration::from_secs(10),
+            ready_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+pub struct BackendHandle {
+    pub state: watch::Receiver<Arc<AppState>>,
+    commands: mpsc::Sender<Command>,
+}
+
+impl BackendHandle {
+    /// Never blocks; a command is dropped when 64 are already waiting.
+    pub fn send(&self, cmd: Command) {
+        let _ = self.commands.try_send(cmd);
+    }
+}
+
+/// Runs the backend on its own thread until the handle is dropped.
+pub fn spawn(deps: Deps) -> BackendHandle {
+    let (commands, command_rx) = mpsc::channel(64);
+    let (state_tx, state) = watch::channel(Arc::default());
+    std::thread::Builder::new()
+        .name("backend".into())
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(run(deps, command_rx, state_tx, Timing::default()));
+        })
+        .expect("backend thread");
+    BackendHandle { state, commands }
+}
+
+/// The event loop. It alone owns the state and never waits for a repository: work runs in tasks
+/// that return an `Event`.
+pub async fn run(
+    deps: Deps,
+    mut commands: mpsc::Receiver<Command>,
+    state: watch::Sender<Arc<AppState>>,
+    timing: Timing,
+) {
+    let mut poll = interval(timing.poll);
+    let mut vm_check = interval(timing.vm_check);
+    for timer in [&mut poll, &mut vm_check] {
+        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    }
+    let mut backend = Backend {
+        vm: VmService::new(deps.colima),
+        connector: deps.docker,
+        ready_timeout: timing.ready_timeout,
+        state: AppState::default(),
+        containers: None,
+        vm_ops: BTreeMap::new(),
+        next_toast: 0,
+        tasks: JoinSet::new(),
+        profile_task: JoinSet::new(),
+        docker_task: JoinSet::new(),
+    };
+    loop {
+        // The first `vm_check` tick is immediate: that is the check on launch.
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(command) => backend.command(command),
+                None => return,
+            },
+            Some(Ok(event)) = backend.tasks.join_next() => backend.event(event),
+            Some(Ok(event)) = backend.profile_task.join_next() => backend.event(event),
+            Some(Ok(event)) = backend.docker_task.join_next() => backend.event(event),
+            _ = poll.tick(), if backend.containers.is_some() => {
+                if backend.docker_task.is_empty() {
+                    backend.refresh_containers();
+                }
+            }
+            _ = vm_check.tick(), if backend.containers.is_none() => {
+                if backend.profile_task.is_empty() {
+                    backend.refresh_profiles();
+                }
+            }
+        }
+        // Unchanged state does not wake the UI.
+        state.send_if_modified(|published| {
+            let changed = **published != backend.state;
+            if changed {
+                *published = Arc::new(backend.state.clone());
+            }
+            changed
+        });
+    }
+}
+
+enum Event {
+    Profiles(Result<Vec<ColimaProfile>>),
+    Connected(Result<(ContainerService, Vec<ContainerSummary>)>),
+    Containers(Result<Vec<ContainerSummary>>),
+    ContainerDone {
+        id: String,
+        result: Result<()>,
+    },
+    VmDone {
+        profile: String,
+        /// The status to assume when `profiles` failed.
+        status: VmStatus,
+        result: Result<()>,
+        profiles: Result<Vec<ColimaProfile>>,
+    },
+    ToastExpired(u64),
+}
+
+struct Backend {
+    vm: VmService,
+    connector: Arc<dyn DockerConnector>,
+    ready_timeout: Duration,
+    state: AppState,
+    /// `Some` while connected to the selected profile.
+    containers: Option<ContainerService>,
+    /// Profiles with a VM action in progress: `Starting` or `Stopping`.
+    vm_ops: BTreeMap<String, VmStatus>,
+    next_toast: u64,
+    /// Work that always runs to completion.
+    tasks: JoinSet<Event>,
+    /// The profile listing in flight. Replacing the set drops an outdated result.
+    profile_task: JoinSet<Event>,
+    /// The connect or container listing in flight, for the selected profile only. Replaced likewise.
+    docker_task: JoinSet<Event>,
+}
+
+impl Backend {
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Refresh => {
+                self.refresh_profiles();
+                self.refresh_containers();
+            }
+            Command::SelectProfile(name) => {
+                let known = self.state.profiles.iter().any(|p| p.name == name);
+                if known && name != self.state.selected {
+                    self.disconnect();
+                    self.state.selected = name;
+                    self.sync_vm();
+                    self.refresh_profiles();
+                }
+            }
+            Command::Vm(action) => self.vm_action(action),
+            Command::Container { id, action } => {
+                let Some(containers) = self.containers.clone() else {
+                    return;
+                };
+                if self.state.busy.insert(id.clone()) {
+                    self.tasks.spawn(async move {
+                        let result = containers.act(&id, action).await;
+                        Event::ContainerDone { id, result }
+                    });
+                }
+            }
+            Command::DismissToast(id) => self.state.toasts.retain(|t| t.id != id),
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Profiles(profiles) => self.apply_profiles(profiles),
+            Event::Connected(Ok((service, containers))) => {
+                self.containers = Some(service);
+                self.state.containers = Arc::new(containers);
+            }
+            // The next `vm_check` tries again.
+            Event::Connected(Err(error)) => self.error_toast(error),
+            Event::Containers(Ok(containers)) => self.state.containers = Arc::new(containers),
+            Event::Containers(Err(DomainError::VmUnreachable(_))) => {
+                self.set_status(&self.state.selected.clone(), VmStatus::Stopped);
+                self.sync_vm();
+                self.refresh_profiles();
+            }
+            Event::Containers(Err(error)) => self.error_toast(error),
+            Event::ContainerDone { id, result } => {
+                self.state.busy.remove(&id);
+                if let Err(error) = result {
+                    self.error_toast(error);
+                }
+                self.refresh_containers();
+            }
+            Event::VmDone {
+                profile,
+                status,
+                result,
+                profiles,
+            } => {
+                self.vm_ops.remove(&profile);
+                self.set_status(&profile, status);
+                if let Err(error) = result {
+                    self.error_toast(error);
+                }
+                // A listing still in flight may predate the end of the action.
+                self.profile_task = JoinSet::new();
+                self.apply_profiles(profiles);
+            }
+            Event::ToastExpired(id) => self.state.toasts.retain(|t| t.id != id),
+        }
+    }
+
+    fn vm_action(&mut self, action: VmAction) {
+        let profile = self.state.selected.clone();
+        if self.vm_ops.contains_key(&profile) {
+            return;
+        }
+        let stop = action == VmAction::Stop;
+        let (during, after) = if stop {
+            (VmStatus::Stopping, VmStatus::Stopped)
+        } else {
+            (VmStatus::Starting, VmStatus::Running)
+        };
+        self.vm_ops.insert(profile.clone(), during);
+        self.sync_vm();
+
+        let vm = self.vm.clone();
+        let connector = self.connector.clone();
+        let limit = self.ready_timeout;
+        self.tasks.spawn(async move {
+            let mut result = vm.run(profile.clone(), action).await;
+            let status = match result {
+                Ok(()) => after,
+                Err(_) => VmStatus::Stopped,
+            };
+            if result.is_ok() && !stop {
+                let ready = wait_ready(&vm, &*connector, &profile);
+                result = timeout(limit, ready).await.map_err(|_| {
+                    let seconds = limit.as_secs();
+                    DomainError::Command(format!("Docker was not ready after {seconds} s."))
+                });
+            }
+            Event::VmDone {
+                profile,
+                status,
+                result,
+                profiles: vm.profiles().await,
+            }
+        });
+    }
+
+    fn refresh_profiles(&mut self) {
+        let vm = self.vm.clone();
+        self.profile_task = JoinSet::new();
+        self.profile_task
+            .spawn(async move { Event::Profiles(vm.profiles().await) });
+    }
+
+    fn refresh_containers(&mut self) {
+        if let Some(containers) = self.containers.clone() {
+            self.docker_task = JoinSet::new();
+            self.docker_task
+                .spawn(async move { Event::Containers(containers.list().await) });
+        }
+    }
+
+    fn apply_profiles(&mut self, result: Result<Vec<ColimaProfile>>) {
+        match result {
+            Ok(profiles) => {
+                let selected = &self.state.selected;
+                let gone = !profiles.iter().any(|p| p.name == *selected)
+                    && !self.vm_ops.contains_key(selected);
+                if gone {
+                    self.disconnect();
+                    let default = profiles.iter().find(|p| p.name == "default");
+                    self.state.selected = default
+                        .or(profiles.first())
+                        .map_or_else(|| "default".into(), |p| p.name.clone());
+                }
+                self.state.profiles = profiles;
+                self.sync_vm();
+            }
+            Err(DomainError::ColimaNotFound) => {
+                self.state.profiles.clear();
+                self.sync_vm();
+                self.state.vm = VmStatus::NotFound;
+            }
+            Err(error) => {
+                self.sync_vm();
+                self.error_toast(error);
+            }
+        }
+    }
+
+    /// Derives `vm` from the profiles, then connects or disconnects to match.
+    fn sync_vm(&mut self) {
+        for profile in &mut self.state.profiles {
+            if let Some(status) = self.vm_ops.get(&profile.name) {
+                profile.status = status.clone();
+            }
+        }
+        let selected = &self.state.selected;
+        let mut profiles = self.state.profiles.iter();
+        let profile = profiles.find(|p| p.name == *selected);
+        self.state.vm = self
+            .vm_ops
+            .get(selected)
+            .or(profile.map(|p| &p.status))
+            .cloned()
+            .unwrap_or(VmStatus::Stopped);
+
+        let running = profile.filter(|_| self.state.vm == VmStatus::Running);
+        let Some(socket) = running.map(|p| p.socket_path.clone()) else {
+            return self.disconnect();
+        };
+        if self.containers.is_none() && self.docker_task.is_empty() {
+            let connector = self.connector.clone();
+            self.docker_task
+                .spawn(async move { Event::Connected(connect(&*connector, &socket).await) });
+        }
+    }
+
+    /// Drops everything that belongs to the current connection, including results on their way.
+    fn disconnect(&mut self) {
+        self.containers = None;
+        self.docker_task = JoinSet::new();
+        self.state.containers = Arc::default();
+        self.state.detail = None;
+        self.state.system = None;
+    }
+
+    fn set_status(&mut self, name: &str, status: VmStatus) {
+        let mut profiles = self.state.profiles.iter_mut();
+        if let Some(profile) = profiles.find(|p| p.name == name) {
+            profile.status = status;
+        }
+    }
+
+    fn error_toast(&mut self, error: DomainError) {
+        let id = self.next_toast;
+        self.next_toast += 1;
+        let message = error.to_string();
+        let toasts = &mut self.state.toasts;
+        // An error that repeats on every poll shows once.
+        toasts.retain(|t| t.message != message);
+        toasts.push(Toast {
+            id,
+            message,
+            is_error: true,
+        });
+        if toasts.len() > MAX_TOASTS {
+            toasts.remove(0);
+        }
+        self.tasks.spawn(async move {
+            sleep(TOAST_TTL).await;
+            Event::ToastExpired(id)
+        });
+    }
+}
+
+async fn connect(
+    connector: &dyn DockerConnector,
+    socket: &Path,
+) -> Result<(ContainerService, Vec<ContainerSummary>)> {
+    let docker = connector.connect(socket)?;
+    docker.ping().await?;
+    let service = ContainerService::new(docker);
+    let containers = service.list().await?;
+    Ok((service, containers))
+}
+
+/// Returns once Docker answers; the caller sets the time limit.
+async fn wait_ready(vm: &VmService, connector: &dyn DockerConnector, name: &str) {
+    let mut socket = None;
+    loop {
+        if socket.is_none() {
+            // The first start creates the profile, so its socket may be unknown until now.
+            let profiles = vm.profiles().await.unwrap_or_default();
+            let profile = profiles.into_iter().find(|p| p.name == name);
+            socket = profile.map(|p| p.socket_path);
+        }
+        if let Some(socket) = &socket
+            && let Ok(docker) = connector.connect(socket)
+            && docker.ping().await.is_ok()
+        {
+            return;
+        }
+        sleep(READY_RETRY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;
