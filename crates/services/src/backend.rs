@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use domain::{
-    ColimaProfile, ColimaRepository, ContainerAction, ContainerSummary, DockerConnector,
-    DomainError, Result, TerminalLauncher, VmAction, VmStatus,
+    ColimaProfile, ColimaRepository, ContainerAction, ContainerDetail, ContainerSummary,
+    DockerConnector, DomainError, LogStream, Result, TerminalLauncher, VmAction, VmStatus,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
+use crate::logs::{LOG_CAP, LOG_TAIL, LogBatch, next_batch};
 use crate::vm::join_error;
-use crate::{AppState, ContainerService, Toast, VmService};
+use crate::{AppState, ContainerService, LogBuffer, LogView, Toast, VmService};
 
 const MAX_TOASTS: usize = 3;
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -22,8 +23,17 @@ pub enum Command {
     Refresh,
     SelectProfile(String),
     Vm(VmAction),
-    Container { id: String, action: ContainerAction },
+    Container {
+        id: String,
+        action: ContainerAction,
+    },
     DismissToast(u64),
+    /// By container id. Replaces the open log.
+    OpenLogs(String),
+    CloseLogs,
+    ClearLogs,
+    /// By container id; `None` closes the detail.
+    Inspect(Option<String>),
 }
 
 pub struct Deps {
@@ -111,6 +121,9 @@ pub async fn run(
         tasks: JoinSet::new(),
         profile_task: JoinSet::new(),
         docker_task: JoinSet::new(),
+        log_buffer: LogBuffer::new(LOG_CAP),
+        log_task: JoinSet::new(),
+        inspect_task: JoinSet::new(),
     };
     loop {
         // The first `vm_check` tick is immediate: that is the check on launch.
@@ -122,6 +135,8 @@ pub async fn run(
             Some(Ok(event)) = backend.tasks.join_next() => backend.event(event),
             Some(Ok(event)) = backend.profile_task.join_next() => backend.event(event),
             Some(Ok(event)) = backend.docker_task.join_next() => backend.event(event),
+            Some(Ok(event)) = backend.log_task.join_next() => backend.event(event),
+            Some(Ok(event)) = backend.inspect_task.join_next() => backend.event(event),
             _ = poll.tick(), if backend.containers.is_some() || backend.unreachable => {
                 if !backend.docker_task.is_empty() {
                     // Still busy with the previous one.
@@ -164,6 +179,8 @@ enum Event {
         profiles: Result<Vec<ColimaProfile>>,
     },
     ToastExpired(u64),
+    Logs(LogBatch),
+    Inspected(Result<ContainerDetail>),
 }
 
 struct Backend {
@@ -188,6 +205,12 @@ struct Backend {
     profile_task: JoinSet<Event>,
     /// The connect or container listing in flight, for the selected profile only. Replaced likewise.
     docker_task: JoinSet<Event>,
+    /// The lines of the open log.
+    log_buffer: LogBuffer,
+    /// Reads the open log, one batch per task. Replaced likewise.
+    log_task: JoinSet<Event>,
+    /// The inspection in flight. Replaced likewise.
+    inspect_task: JoinSet<Event>,
 }
 
 impl Backend {
@@ -220,6 +243,22 @@ impl Backend {
                 }
             }
             Command::DismissToast(id) => self.state.toasts.retain(|t| t.id != id),
+            Command::OpenLogs(id) => self.open_logs(id),
+            Command::CloseLogs => self.close_logs(),
+            Command::ClearLogs => {
+                self.log_buffer.clear();
+                self.publish_logs();
+            }
+            Command::Inspect(id) => {
+                self.inspect_task = JoinSet::new();
+                match (id, self.containers.clone()) {
+                    (Some(id), Some(containers)) => {
+                        self.inspect_task
+                            .spawn(async move { Event::Inspected(containers.inspect(&id).await) });
+                    }
+                    _ => self.state.detail = None,
+                }
+            }
         }
     }
 
@@ -281,6 +320,57 @@ impl Backend {
                 self.apply_profiles(profiles);
             }
             Event::ToastExpired(id) => self.state.toasts.retain(|t| t.id != id),
+            Event::Logs(LogBatch { entries, rest }) => {
+                if !entries.is_empty() {
+                    self.log_buffer.append(entries);
+                    self.publish_logs();
+                }
+                match rest {
+                    Ok(Some(stream)) => self.read_logs(stream),
+                    // The container listing notices a lost VM and says so.
+                    Ok(None) | Err(DomainError::VmUnreachable(_)) => {}
+                    Err(error) => self.error_toast(error),
+                }
+            }
+            Event::Inspected(Ok(detail)) => self.state.detail = Some(Arc::new(detail)),
+            Event::Inspected(Err(error)) => {
+                self.state.detail = None;
+                self.error_toast(error);
+            }
+        }
+    }
+
+    fn open_logs(&mut self, id: String) {
+        let mut listed = self.state.containers.iter();
+        let (Some(containers), Some(container)) =
+            (self.containers.clone(), listed.find(|c| c.id == id))
+        else {
+            return;
+        };
+        let container_name = container.name.clone();
+        self.close_logs();
+        self.state.logs = Some(LogView {
+            container_name,
+            lines: Arc::default(),
+            container_id: id.clone(),
+        });
+        self.read_logs(containers.logs(&id, LOG_TAIL));
+    }
+
+    fn close_logs(&mut self) {
+        self.log_task = JoinSet::new();
+        self.log_buffer.clear();
+        self.state.logs = None;
+    }
+
+    fn read_logs(&mut self, stream: LogStream) {
+        self.log_task
+            .spawn(async move { Event::Logs(next_batch(stream).await) });
+    }
+
+    fn publish_logs(&mut self) {
+        if let Some(view) = &mut self.state.logs {
+            view.lines = Arc::new(self.log_buffer.snapshot());
         }
     }
 
@@ -420,6 +510,8 @@ impl Backend {
     fn disconnect(&mut self) {
         self.containers = None;
         self.docker_task = JoinSet::new();
+        self.inspect_task = JoinSet::new();
+        self.close_logs();
         self.state.containers = Arc::default();
         self.state.containers_loaded = false;
         self.state.detail = None;

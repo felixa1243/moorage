@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use gpui::{AssetSource, Result, SharedString};
 use gpui_kit_assets::icon_assets;
 
-icon_assets!(ExtraIcons, [Trash]);
+icon_assets!(ExtraIcons, [Logs, Trash]);
 
 /// The default icons, plus those they lack.
 pub struct Assets;

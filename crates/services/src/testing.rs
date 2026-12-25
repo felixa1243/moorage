@@ -37,6 +37,10 @@ pub struct MockDocker {
     pub action_result: Mutex<Result<()>>,
     pub action_delay: Mutex<Duration>,
     pub actions: Mutex<Vec<(String, ContainerAction)>>,
+    /// By container id; opening a log takes it. Others stay open and silent.
+    pub logs: Mutex<HashMap<String, LogStream>>,
+    /// By container id; others are not found.
+    pub details: Mutex<HashMap<String, ContainerDetail>>,
 }
 
 impl MockDocker {
@@ -48,6 +52,8 @@ impl MockDocker {
             action_result: Mutex::new(Ok(())),
             action_delay: Mutex::default(),
             actions: Mutex::default(),
+            logs: Mutex::default(),
+            details: Mutex::default(),
         })
     }
 }
@@ -66,7 +72,8 @@ impl DockerRepository for MockDocker {
     }
 
     async fn inspect_container(&self, id: &str) -> Result<ContainerDetail> {
-        Err(DomainError::NotFound(id.into()))
+        let detail = self.details.lock().unwrap().get(id).cloned();
+        detail.ok_or_else(|| DomainError::NotFound(id.into()))
     }
 
     async fn container_action(&self, id: &str, action: ContainerAction) -> Result<()> {
@@ -76,8 +83,9 @@ impl DockerRepository for MockDocker {
         self.action_result.lock().unwrap().clone()
     }
 
-    fn logs(&self, _id: &str, _tail: usize) -> LogStream {
-        Box::pin(futures_util::stream::empty())
+    fn logs(&self, id: &str, _tail: usize) -> LogStream {
+        let log = self.logs.lock().unwrap().remove(id);
+        log.unwrap_or_else(|| Box::pin(futures_util::stream::pending()))
     }
 
     async fn list_images(&self) -> Result<Vec<ImageSummary>> {
@@ -174,5 +182,13 @@ impl TerminalLauncher for MockTerminal {
         let call = (terminal, socket.into(), container_id.into());
         self.opened.lock().unwrap().push(call);
         Ok(())
+    }
+}
+
+pub fn log_line(message: &str) -> LogEntry {
+    LogEntry {
+        source: LogSource::Stdout,
+        timestamp: Some("2026-12-25T10:00:00.000000000Z".into()),
+        message: message.into(),
     }
 }

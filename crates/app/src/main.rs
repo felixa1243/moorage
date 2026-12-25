@@ -57,7 +57,7 @@ fn main() {
                     size(px(1080.), px(680.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(960.), px(420.))),
+                window_min_size: Some(size(px(1016.), px(420.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Colimabar".into()),
                     ..Default::default()

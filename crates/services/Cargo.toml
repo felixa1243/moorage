@@ -4,15 +4,15 @@ edition.workspace = true
 version.workspace = true
 
 [features]
-testing = ["dep:async-trait", "dep:futures-util"]
+testing = ["dep:async-trait"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
 domain = { path = "../domain" }
-futures-util = { workspace = true, optional = true }
+futures-util.workspace = true
+regex.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 async-trait.workspace = true
-futures-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

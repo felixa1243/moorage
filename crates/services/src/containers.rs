@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use domain::{ContainerAction, ContainerDetail, ContainerSummary, DockerRepository, Result};
+use domain::{
+    ContainerAction, ContainerDetail, ContainerSummary, DockerRepository, LogStream, Result,
+};
 
 #[derive(Clone)]
 pub struct ContainerService {
@@ -25,5 +27,9 @@ impl ContainerService {
 
     pub async fn inspect(&self, id: &str) -> Result<ContainerDetail> {
         self.repo.inspect_container(id).await
+    }
+
+    pub fn logs(&self, id: &str, tail: usize) -> LogStream {
+        self.repo.logs(id, tail)
     }
 }

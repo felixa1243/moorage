@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::LogView;
 use domain::{
     ColimaProfile, ContainerDetail, ContainerSummary, DiskUsage, ImageSummary, Terminal, VmStatus,
     VolumeSummary,
@@ -35,6 +36,8 @@ pub struct AppState {
     /// Ids of containers with an action in progress.
     pub busy: BTreeSet<String>,
     pub detail: Option<Arc<ContainerDetail>>,
+    /// The open log. Its lines stay after the container stops.
+    pub logs: Option<LogView>,
     pub toasts: Vec<Toast>,
     pub system: Option<Arc<SystemSnapshot>>,
     pub terminals: Vec<Terminal>,
@@ -52,6 +55,7 @@ impl Default for AppState {
             containers_loaded: false,
             busy: BTreeSet::new(),
             detail: None,
+            logs: None,
             toasts: Vec::new(),
             system: None,
             terminals: Vec::new(),

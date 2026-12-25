@@ -83,11 +83,28 @@ impl RootView {
                     .child(format!("{:?}", container.status)),
             )
             .when(busy, |this| this.child(Spinner::new().xsmall()));
-        let actions = h_flex().justify_end().gap_1().children(
-            actions(&container.status)
-                .into_iter()
-                .map(|action| action_button(action, container, cx).disabled(busy)),
-        );
+        let actions = h_flex()
+            .justify_end()
+            .gap_1()
+            .children(
+                actions(&container.status)
+                    .into_iter()
+                    .map(|action| action_button(action, container, cx).disabled(busy)),
+            )
+            .child(panel_button(
+                "Logs",
+                IconName::Logs,
+                Command::OpenLogs,
+                container,
+                cx,
+            ))
+            .child(panel_button(
+                "Inspect",
+                IconName::Info,
+                |id| Command::Inspect(Some(id)),
+                container,
+                cx,
+            ));
         columns(
             div().truncate().font_medium().child(container.name.clone()),
             div()
@@ -129,7 +146,7 @@ fn columns(
         .child(div().flex_none().w(px(104.)).child(status))
         .child(div().flex_none().w(px(168.)).child(ports))
         .child(div().flex_none().w(px(64.)).child(created))
-        .child(div().flex_none().w(px(108.)).child(actions))
+        .child(div().flex_none().w(px(164.)).child(actions))
 }
 
 fn ports(ports: &[PortMapping], cx: &App) -> impl IntoElement {
@@ -242,6 +259,28 @@ fn action_button(
                     action: action.clone(),
                 });
             }
+        }))
+}
+
+fn panel_button(
+    label: &'static str,
+    icon: IconName,
+    command: fn(String) -> Command,
+    container: &ContainerSummary,
+    cx: &mut Context<RootView>,
+) -> Button {
+    let id = container.id.clone();
+    Button::new(label)
+        .icon(icon)
+        .tooltip(label)
+        .small()
+        .ghost()
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+            // As in `action_button`.
+            if event.click_count() > 1 {
+                return;
+            }
+            this.backend.send(command(id.clone()));
         }))
 }
 

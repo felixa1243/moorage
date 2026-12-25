@@ -5,7 +5,7 @@ use domain::{VmAction, VmStatus};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, UniformListScrollHandle, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -20,6 +20,7 @@ use gpui_component::{
 };
 use services::{AppState, BackendHandle, Command};
 
+use super::{inspector::InspectorTab, logs::LogPanel};
 use crate::theme::vm_color;
 
 /// How often container ages are redrawn.
@@ -36,6 +37,8 @@ pub struct RootView {
     pub(super) state: Arc<AppState>,
     pub(super) search: Entity<InputState>,
     pub(super) list_scroll: UniformListScrollHandle,
+    pub(super) logs: LogPanel,
+    pub(super) inspector_tab: InspectorTab,
     section: Section,
 }
 
@@ -49,6 +52,14 @@ impl RootView {
             }
         })
         .detach();
+        let logs = LogPanel::new(window, cx);
+        cx.subscribe(&logs.input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_logs(cx);
+                cx.notify();
+            }
+        })
+        .detach();
 
         let mut updates = backend.state.clone();
         let state = updates.borrow_and_update().clone();
@@ -56,7 +67,11 @@ impl RootView {
             while updates.changed().await.is_ok() {
                 let state = updates.borrow_and_update().clone();
                 let updated = this.update(cx, |this, cx| {
+                    let logs_changed = this.state.logs != state.logs;
                     this.state = state;
+                    if logs_changed {
+                        this.refresh_logs();
+                    }
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -80,11 +95,13 @@ impl RootView {
             state,
             search,
             list_scroll: UniformListScrollHandle::new(),
+            logs,
+            inspector_tab: InspectorTab::Env,
             section: Section::Containers,
         }
     }
 
-    fn command_button(
+    pub(super) fn command_button(
         id: &'static str,
         label: &'static str,
         command: fn() -> Command,
@@ -149,6 +166,13 @@ impl RootView {
             })
     }
 
+    /// Unlike `state.vm`, which says Stopped while Docker is unreachable: that VM can still be
+    /// stopped.
+    fn colima_running(&self) -> bool {
+        let mut profiles = self.state.profiles.iter();
+        profiles.any(|p| p.name == self.state.selected && p.status == VmStatus::Running)
+    }
+
     fn topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.state;
         let vm = &state.vm;
@@ -158,11 +182,7 @@ impl RootView {
         } else {
             "Checking"
         };
-        // Not `vm`, which says Stopped while Docker is unreachable: that VM can still be stopped.
-        let running = state
-            .profiles
-            .iter()
-            .any(|p| p.name == state.selected && p.status == VmStatus::Running);
+        let running = self.colima_running();
         let color = vm_color(vm, cx);
         h_flex()
             .flex_none()
@@ -221,7 +241,26 @@ impl RootView {
                     ),
                 )
                 .child(self.container_list(cx))
+                .children(self.panels(cx))
                 .into_any_element(),
+            VmStatus::Stopped if self.colima_running() => empty_state(
+                "Docker is not responding",
+                "Colima is running, but its Docker does not answer. Still trying. If this lasts, \
+                 restart the virtual machine.",
+            )
+            .content(
+                EmptyContent::new().child(
+                    Self::command_button(
+                        "restart-empty",
+                        "Restart",
+                        || Command::Vm(VmAction::Restart),
+                        cx,
+                    )
+                    .icon(IconName::RotateCw)
+                    .primary(),
+                ),
+            )
+            .into_any_element(),
             VmStatus::Stopped => empty_state(
                 "Colima is stopped",
                 "Start the virtual machine to see its containers.",
@@ -252,6 +291,21 @@ impl RootView {
                 empty_state("Colima is stopping", "This can take a minute.").into_any_element()
             }
         }
+    }
+
+    /// The open log and inspector, side by side below the containers.
+    fn panels(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (logs, detail) = (&self.state.logs, &self.state.detail);
+        (logs.is_some() || detail.is_some()).then(|| {
+            h_flex()
+                .flex_none()
+                .h(relative(0.5))
+                .items_start()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .children(logs.as_ref().map(|view| self.log_panel(view, cx)))
+                .children(detail.as_ref().map(|detail| self.inspector(detail, cx)))
+        })
     }
 
     fn toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {

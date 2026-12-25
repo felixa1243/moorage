@@ -1,4 +1,4 @@
-use domain::{ColimaProfile, DomainError, Result, VmStatus};
+use domain::{ColimaProfile, DomainError, LogEntry, Result, VmStatus};
 
 use super::*;
 use crate::testing::*;
@@ -544,4 +544,151 @@ async fn colima_removed_while_unreachable_stays_not_found() {
     *h.colima.profiles.lock().unwrap() = Err(DomainError::ColimaNotFound);
     h.until("not found", |s| s.vm == VmStatus::NotFound).await;
     h.stays("not found", |s| s.vm == VmStatus::NotFound).await;
+}
+
+type LogSender = mpsc::UnboundedSender<Result<LogEntry>>;
+
+/// The log of a container; it ends when the sender is dropped.
+fn script_log(docker: &MockDocker, id: &str) -> LogSender {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async {
+        receiver.recv().await.map(|entry| (entry, receiver))
+    });
+    let mut logs = docker.logs.lock().unwrap();
+    logs.insert(id.into(), Box::pin(stream));
+    sender
+}
+
+/// The backend dropped the stream.
+async fn until_closed(log: &LogSender) {
+    let closed = tokio::time::timeout(Duration::from_secs(20), log.closed());
+    closed.await.expect("the stream is still open");
+}
+
+fn messages(state: &AppState) -> Vec<&str> {
+    let lines = state.logs.iter().flat_map(|l| l.lines.iter());
+    lines.map(|l| l.message.as_str()).collect()
+}
+
+#[tokio::test]
+async fn open_logs_publishes_lines() {
+    let (mut h, docker) = Harness::running();
+    let log = script_log(&docker, "a");
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::OpenLogs("a".into())).await;
+    let state = h.until("open", |s| s.logs.is_some()).await;
+    let view = state.logs.as_ref().unwrap();
+    assert_eq!((&*view.container_id, &*view.container_name), ("a", "a"));
+
+    log.send(Ok(log_line("one"))).unwrap();
+    h.until("first line", |s| messages(s) == ["one"]).await;
+    log.send(Ok(log_line("two"))).unwrap();
+    h.until("second line", |s| messages(s) == ["one", "two"])
+        .await;
+
+    h.send(Command::ClearLogs).await;
+    h.until("cleared", |s| s.logs.is_some() && messages(s).is_empty())
+        .await;
+    log.send(Ok(log_line("three"))).unwrap();
+    h.until("after clear", |s| messages(s) == ["three"]).await;
+
+    h.send(Command::CloseLogs).await;
+    h.until("closed", |s| s.logs.is_none()).await;
+    until_closed(&log).await;
+}
+
+#[tokio::test]
+async fn busy_log_is_published_at_most_every_100_ms() {
+    let (mut h, docker) = Harness::running();
+    let log = script_log(&docker, "a");
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::OpenLogs("a".into())).await;
+    h.until("open", |s| s.logs.is_some()).await;
+    let start = tokio::time::Instant::now();
+    let writer = tokio::spawn(async move {
+        for i in 0..200 {
+            log.send(Ok(log_line(&i.to_string()))).unwrap();
+            sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let (mut updates, mut seen) = (0, 0);
+    while seen < 200 {
+        h.state.changed().await.unwrap();
+        let count = messages(&h.state.borrow_and_update()).len();
+        updates += usize::from(count != seen);
+        seen = count;
+    }
+    writer.await.unwrap();
+    // One more for the end of the stream, which does not wait.
+    let limit = start.elapsed().as_millis() as usize / 100 + 1;
+    assert!(updates <= limit, "{updates} updates, limit {limit}");
+}
+
+#[tokio::test]
+async fn ended_log_keeps_its_lines() {
+    let (mut h, docker) = Harness::running();
+    let log = script_log(&docker, "a");
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::OpenLogs("a".into())).await;
+    log.send(Ok(log_line("last words"))).unwrap();
+    log.send(Err(command_error("log broke"))).unwrap();
+    drop(log);
+    let state = h.until("toast", |s| !s.toasts.is_empty()).await;
+    assert_eq!(state.toasts[0].message, "log broke");
+    h.stays("keeping the lines", |s| messages(s) == ["last words"])
+        .await;
+}
+
+#[tokio::test]
+async fn opening_other_logs_replaces_stream() {
+    let (mut h, docker) = Harness::running();
+    let (a, b) = (script_log(&docker, "a"), script_log(&docker, "b"));
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::OpenLogs("a".into())).await;
+    a.send(Ok(log_line("from a"))).unwrap();
+    h.until("log of a", |s| messages(s) == ["from a"]).await;
+    // Still being collected when the other log opens.
+    a.send(Ok(log_line("late"))).unwrap();
+    h.send(Command::OpenLogs("b".into())).await;
+    until_closed(&a).await;
+    b.send(Ok(log_line("from b"))).unwrap();
+    let state = h.until("log of b", |s| messages(s) == ["from b"]).await;
+    assert_eq!(state.logs.as_ref().unwrap().container_id, "b");
+}
+
+#[tokio::test]
+async fn vm_dying_cancels_log_stream() {
+    let (mut h, docker) = Harness::running();
+    let log = script_log(&docker, "a");
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::OpenLogs("a".into())).await;
+    log.send(Ok(log_line("one"))).unwrap();
+    h.until("line", |s| messages(s) == ["one"]).await;
+    *docker.containers.lock().unwrap() = Err(DomainError::VmUnreachable("gone".into()));
+    let state = h.until("stopped", |s| s.vm == VmStatus::Stopped).await;
+    assert_eq!(state.logs, None);
+    until_closed(&log).await;
+}
+
+#[tokio::test]
+async fn inspect_shows_and_hides_the_detail() {
+    let (mut h, docker) = Harness::running();
+    let detail = domain::ContainerDetail {
+        id: "a".into(),
+        name: "a".into(),
+        env: vec![("KEY".into(), "value".into())],
+        mounts: Vec::new(),
+        networks: Vec::new(),
+        command: Vec::new(),
+        labels: BTreeMap::new(),
+    };
+    docker.details.lock().unwrap().insert("a".into(), detail);
+    h.until_containers(&["a", "b"]).await;
+    h.send(Command::Inspect(Some("a".into()))).await;
+    let state = h.until("detail", |s| s.detail.is_some()).await;
+    assert_eq!(state.detail.as_ref().unwrap().env[0].1, "value");
+    h.send(Command::Inspect(None)).await;
+    h.until("closed", |s| s.detail.is_none()).await;
+    h.send(Command::Inspect(Some("b".into()))).await;
+    h.until("not found", |s| s.toasts.len() == 1).await;
 }
