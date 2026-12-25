@@ -1,0 +1,234 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use domain::{ContainerAction, ContainerStatus, ContainerSummary, PortMapping};
+use gpui::{
+    AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
+    h_flex,
+    scroll::ScrollableElement as _,
+    spinner::Spinner,
+    tag::Tag,
+    v_flex,
+};
+use gpui_kit_assets::IconName;
+use services::Command;
+
+use super::root::{RootView, empty_state};
+use crate::{format, theme::container_color};
+
+impl RootView {
+    pub(super) fn container_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let containers = self.state.containers.clone();
+        let visible = format::filter_containers(&containers, &self.search.read(cx).value());
+        if visible.is_empty() {
+            return empty_state("No containers", "Nothing to show here.").into_any_element();
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_secs() as i64);
+        let header = columns("Name", "Image", "Status", "Ports", "Created", div())
+            .h_8()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground);
+        let rows = uniform_list(
+            "containers",
+            visible.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let rows = visible[range].iter();
+                rows.map(|&i| this.container_row(&containers[i], now, cx))
+                    .collect()
+            }),
+        );
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(rows.track_scroll(&self.list_scroll).size_full())
+                    .vertical_scrollbar(&self.list_scroll),
+            )
+            .into_any_element()
+    }
+
+    fn container_row(
+        &self,
+        container: &ContainerSummary,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let busy = self.state.busy.contains(&container.id);
+        let color = container_color(&container.status, cx);
+        let status = h_flex()
+            .gap_2()
+            .child(
+                Tag::custom(color.opacity(0.12), color, color.opacity(0.3))
+                    .small()
+                    .child(format!("{:?}", container.status)),
+            )
+            .when(busy, |this| this.child(Spinner::new().xsmall()));
+        let ports = div().overflow_x_scrollbar().id("ports").child(
+            h_flex()
+                .gap_2()
+                .children(container.ports.iter().enumerate().map(port)),
+        );
+        let actions = h_flex().justify_end().gap_1().children(
+            actions(&container.status)
+                .into_iter()
+                .map(|action| action_button(action, container, cx).disabled(busy)),
+        );
+        columns(
+            div().truncate().font_medium().child(container.name.clone()),
+            div()
+                .truncate()
+                .text_color(cx.theme().muted_foreground)
+                .child(container.image.clone()),
+            status,
+            ports,
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(format::age(container.created, now)),
+            actions,
+        )
+        .id(SharedString::from(container.id.clone()))
+        .h(px(44.))
+        .text_sm()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .hover(|style| style.bg(cx.theme().list_hover))
+        .into_any_element()
+    }
+}
+
+fn columns(
+    name: impl IntoElement,
+    image: impl IntoElement,
+    status: impl IntoElement,
+    ports: impl IntoElement,
+    created: impl IntoElement,
+    actions: impl IntoElement,
+) -> Div {
+    h_flex()
+        .w_full()
+        .flex_none()
+        .px_4()
+        .gap_4()
+        .child(div().flex_1().min_w_0().child(name))
+        .child(div().flex_1().min_w_0().child(image))
+        .child(div().flex_none().w(px(104.)).child(status))
+        .child(div().flex_none().w(px(136.)).child(ports))
+        .child(div().flex_none().w(px(64.)).child(created))
+        .child(div().flex_none().w(px(108.)).child(actions))
+}
+
+fn port((i, port): (usize, &PortMapping)) -> AnyElement {
+    match (port.host_port, format::port_url(port)) {
+        (Some(host_port), Some(url)) => Button::new(i)
+            .label(format!("localhost:{host_port}"))
+            .tooltip(format::port_label(port))
+            .link()
+            .small()
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .into_any_element(),
+        _ => div()
+            .flex_none()
+            .child(format::port_label(port))
+            .into_any_element(),
+    }
+}
+
+/// Docker refuses to remove these without force.
+fn is_live(status: &ContainerStatus) -> bool {
+    matches!(
+        status,
+        ContainerStatus::Running | ContainerStatus::Paused | ContainerStatus::Restarting
+    )
+}
+
+fn actions(status: &ContainerStatus) -> Vec<ContainerAction> {
+    use ContainerAction::*;
+    let remove = Remove {
+        force: is_live(status),
+    };
+    match status {
+        ContainerStatus::Created | ContainerStatus::Exited => vec![Start, remove],
+        ContainerStatus::Running => vec![Stop, Restart, Pause, remove],
+        ContainerStatus::Paused => vec![Unpause, Stop, remove],
+        ContainerStatus::Restarting => vec![Stop, remove],
+        ContainerStatus::Dead => vec![remove],
+        ContainerStatus::Removing | ContainerStatus::Unknown => vec![],
+    }
+}
+
+fn action_button(
+    action: ContainerAction,
+    container: &ContainerSummary,
+    cx: &mut Context<RootView>,
+) -> Button {
+    let (label, icon) = match action {
+        ContainerAction::Start => ("Start", IconName::Play),
+        ContainerAction::Stop => ("Stop", IconName::Square),
+        ContainerAction::Restart => ("Restart", IconName::RotateCw),
+        ContainerAction::Pause => ("Pause", IconName::Pause),
+        ContainerAction::Unpause => ("Unpause", IconName::Play),
+        ContainerAction::Remove { .. } => ("Remove", IconName::Trash),
+    };
+    let id = container.id.clone();
+    let name = container.name.clone();
+    Button::new(label)
+        .icon(icon)
+        .tooltip(label)
+        .small()
+        .ghost()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if action == (ContainerAction::Remove { force: true }) {
+                confirm_remove(id.clone(), name.clone(), window, cx);
+            } else {
+                this.backend.send(Command::Container {
+                    id: id.clone(),
+                    action: action.clone(),
+                });
+            }
+        }))
+}
+
+fn confirm_remove(id: String, name: String, window: &mut Window, cx: &mut Context<RootView>) {
+    let view = cx.entity();
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let view = view.clone();
+        let id = id.clone();
+        dialog
+            .title(format!("Remove “{name}”?"))
+            .description("It is still active. It will be stopped and deleted.")
+            .confirm()
+            .ok_text("Remove")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, cx| {
+                view.read(cx).backend.send(Command::Container {
+                    id: id.clone(),
+                    action: ContainerAction::Remove { force: true },
+                });
+                true
+            })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_live_containers_are_removed_with_force() {
+        let removes = |status, force| actions(&status).contains(&ContainerAction::Remove { force });
+        assert!(removes(ContainerStatus::Running, true));
+        assert!(removes(ContainerStatus::Paused, true));
+        assert!(removes(ContainerStatus::Exited, false));
+        assert!(removes(ContainerStatus::Created, false));
+    }
+}
