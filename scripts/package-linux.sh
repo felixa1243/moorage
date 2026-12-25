@@ -29,6 +29,7 @@ Categories=Development;
 Keywords=docker;container;
 StartupWMClass=moorage
 DESKTOP
+chmod 644 "$root/usr/share/applications/moorage.desktop"
 
 mkdir -p dist
 tar -C "$work" --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"
@@ -46,7 +47,7 @@ Version: $version
 Architecture: $arch
 Maintainer: Moorage <moorage@localhost>
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
-Depends: $linked, libwayland-client0, libvulkan1 | libegl1
+Depends: $linked, libwayland-client0, libwayland-egl1, libegl1, libvulkan1
 Recommends: mesa-vulkan-drivers
 Suggests: docker-ce-cli | docker.io
 Section: utils
