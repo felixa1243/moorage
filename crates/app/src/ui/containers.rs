@@ -2,8 +2,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{ContainerAction, ContainerStatus, ContainerSummary, PortMapping};
 use gpui::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
@@ -12,6 +13,7 @@ use gpui_component::{
     scroll::ScrollableElement as _,
     spinner::Spinner,
     tag::Tag,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -20,8 +22,16 @@ use services::Command;
 use super::root::{RootView, empty_state};
 use crate::{format, theme::container_color};
 
+/// Per row: a published range can hold thousands.
+const MAX_PORTS: usize = 8;
+const MAX_TOOLTIP_PORTS: usize = 12;
+
 impl RootView {
     pub(super) fn container_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.containers_loaded {
+            return empty_state("Loading containers", "Waiting for Docker to answer.")
+                .into_any_element();
+        }
         let containers = self.state.containers.clone();
         let visible = format::filter_containers(&containers, &self.search.read(cx).value());
         if visible.is_empty() {
@@ -73,11 +83,6 @@ impl RootView {
                     .child(format!("{:?}", container.status)),
             )
             .when(busy, |this| this.child(Spinner::new().xsmall()));
-        let ports = div().overflow_x_scrollbar().id("ports").child(
-            h_flex()
-                .gap_2()
-                .children(container.ports.iter().enumerate().map(port)),
-        );
         let actions = h_flex().justify_end().gap_1().children(
             actions(&container.status)
                 .into_iter()
@@ -90,7 +95,7 @@ impl RootView {
                 .text_color(cx.theme().muted_foreground)
                 .child(container.image.clone()),
             status,
-            ports,
+            ports(&container.ports, cx),
             div()
                 .text_color(cx.theme().muted_foreground)
                 .child(format::age(container.created, now)),
@@ -122,9 +127,47 @@ fn columns(
         .child(div().flex_1().min_w_0().child(name))
         .child(div().flex_1().min_w_0().child(image))
         .child(div().flex_none().w(px(104.)).child(status))
-        .child(div().flex_none().w(px(136.)).child(ports))
+        .child(div().flex_none().w(px(168.)).child(ports))
         .child(div().flex_none().w(px(64.)).child(created))
         .child(div().flex_none().w(px(108.)).child(actions))
+}
+
+fn ports(ports: &[PortMapping], cx: &App) -> impl IntoElement {
+    let (shown, rest) = ports.split_at(ports.len().min(MAX_PORTS));
+    h_flex()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_x_scrollbar()
+                .id("ports")
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .children(shown.iter().enumerate().map(port)),
+                ),
+        )
+        .when(!rest.is_empty(), |this| {
+            let mut hidden: Vec<_> = rest
+                .iter()
+                .take(MAX_TOOLTIP_PORTS)
+                .map(format::port_label)
+                .collect();
+            if rest.len() > MAX_TOOLTIP_PORTS {
+                hidden.push("…".into());
+            }
+            let hidden = SharedString::from(hidden.join("\n"));
+            this.child(
+                div()
+                    .id("more-ports")
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("+{} more", rest.len()))
+                    .tooltip(move |window, cx| Tooltip::new(hidden.clone()).build(window, cx)),
+            )
+        })
 }
 
 fn port((i, port): (usize, &PortMapping)) -> AnyElement {
@@ -186,7 +229,11 @@ fn action_button(
         .tooltip(label)
         .small()
         .ghost()
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            // The list can shift after the first click, so the second would hit another container.
+            if event.click_count() > 1 {
+                return;
+            }
             if action == (ContainerAction::Remove { force: true }) {
                 confirm_remove(id.clone(), name.clone(), window, cx);
             } else {

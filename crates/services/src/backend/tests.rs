@@ -481,3 +481,67 @@ async fn panicked_action_does_not_stay_busy() {
     let state = h.until("toast", |s| !s.toasts.is_empty()).await;
     assert!(state.busy.is_empty());
 }
+
+#[tokio::test]
+async fn profiles_are_checked_once_the_first_listing_ends() {
+    for profiles in [
+        Ok(Vec::new()),
+        Err(DomainError::ColimaNotFound),
+        Err(command_error("bad config")),
+    ] {
+        let (mut h, _) = Harness::new(profiles);
+        assert!(!h.state.borrow().profiles_checked);
+        h.until("checked", |s| s.profiles_checked).await;
+    }
+}
+
+#[tokio::test]
+async fn containers_are_loaded_only_while_connected() {
+    let (mut h, docker) = Harness::running();
+    *docker.containers.lock().unwrap() = Ok(Vec::new());
+    *docker.list_delay.lock().unwrap() = SLOW;
+    let state = h.until("running", |s| s.vm == VmStatus::Running).await;
+    assert!(!state.containers_loaded);
+    let state = h.until("loaded", |s| s.containers_loaded).await;
+    assert!(state.containers.is_empty());
+    *docker.containers.lock().unwrap() = unreachable();
+    let state = h.until("stopped", |s| s.vm == VmStatus::Stopped).await;
+    assert!(!state.containers_loaded);
+}
+
+#[tokio::test]
+async fn stop_and_restart_work_while_docker_is_unreachable() {
+    for (action, during, after) in [
+        (VmAction::Stop, VmStatus::Stopping, VmStatus::Stopped),
+        (VmAction::Restart, VmStatus::Starting, VmStatus::Running),
+    ] {
+        let (mut h, docker) = Harness::running();
+        *docker.ping.lock().unwrap() = unreachable();
+        h.until("unreachable", |s| {
+            s.vm == VmStatus::Stopped && s.profiles.iter().any(|p| p.status == VmStatus::Running)
+        })
+        .await;
+        *h.colima.run_delay.lock().unwrap() = SLOW;
+        h.send(Command::Vm(action.clone())).await;
+        h.until("during", |s| s.vm == during).await;
+        *docker.ping.lock().unwrap() = Ok(());
+        let state = h.until("done", |s| s.vm != during).await;
+        assert_eq!(state.vm, after);
+        assert_eq!(state.profiles[0].status, after);
+        let runs = h.colima.runs.lock().unwrap().clone();
+        assert_eq!(runs, [("default".to_string(), action)]);
+    }
+}
+
+#[tokio::test]
+async fn colima_removed_while_unreachable_stays_not_found() {
+    let (mut h, docker) = Harness::running();
+    *docker.ping.lock().unwrap() = unreachable();
+    h.until("unreachable", |s| {
+        s.profiles_checked && s.vm == VmStatus::Stopped
+    })
+    .await;
+    *h.colima.profiles.lock().unwrap() = Err(DomainError::ColimaNotFound);
+    h.until("not found", |s| s.vm == VmStatus::NotFound).await;
+    h.stays("not found", |s| s.vm == VmStatus::NotFound).await;
+}

@@ -231,6 +231,7 @@ impl Backend {
                 self.unreachable = false;
                 self.docker_error = None;
                 self.state.containers = Arc::new(containers);
+                self.state.containers_loaded = true;
                 self.sync_vm();
             }
             Event::Containers(Ok(containers)) => {
@@ -343,6 +344,7 @@ impl Backend {
     }
 
     fn apply_profiles(&mut self, result: Result<Vec<ColimaProfile>>) {
+        self.state.profiles_checked = true;
         match result {
             Ok(profiles) => {
                 self.profiles_error = None;
@@ -359,6 +361,8 @@ impl Backend {
             }
             Err(DomainError::ColimaNotFound) => {
                 self.state.profiles.clear();
+                // Otherwise `poll` keeps calling `sync_vm`, which turns NotFound into Stopped.
+                self.unreachable = false;
                 self.sync_vm();
                 self.state.vm = VmStatus::NotFound;
             }
@@ -417,6 +421,7 @@ impl Backend {
         self.containers = None;
         self.docker_task = JoinSet::new();
         self.state.containers = Arc::default();
+        self.state.containers_loaded = false;
         self.state.detail = None;
         self.state.system = None;
     }

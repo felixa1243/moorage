@@ -150,9 +150,19 @@ impl RootView {
     }
 
     fn topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let vm = &self.state.vm;
+        let state = &self.state;
+        let vm = &state.vm;
         let changing = matches!(vm, VmStatus::Starting | VmStatus::Stopping);
-        let running = *vm == VmStatus::Running;
+        let label = if state.profiles_checked {
+            vm_label(vm)
+        } else {
+            "Checking"
+        };
+        // Not `vm`, which says Stopped while Docker is unreachable: that VM can still be stopped.
+        let running = state
+            .profiles
+            .iter()
+            .any(|p| p.name == state.selected && p.status == VmStatus::Running);
         let color = vm_color(vm, cx);
         h_flex()
             .flex_none()
@@ -166,13 +176,13 @@ impl RootView {
             } else {
                 div().size_2().rounded_full().bg(color).into_any_element()
             })
-            .child(div().text_sm().font_medium().child(vm_label(vm)))
+            .child(div().text_sm().font_medium().child(label))
             .child(div().flex_1())
             .child(
                 Self::command_button("start", "Start", || Command::Vm(VmAction::Start), cx)
                     .icon(IconName::Play)
                     .small()
-                    .disabled(*vm != VmStatus::Stopped),
+                    .disabled(!state.profiles_checked || *vm != VmStatus::Stopped),
             )
             .child(
                 Self::command_button("stop", "Stop", || Command::Vm(VmAction::Stop), cx)
@@ -196,6 +206,9 @@ impl RootView {
     }
 
     fn containers_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.profiles_checked {
+            return empty_state("Checking Colima", "Looking for profiles.").into_any_element();
+        }
         match self.state.vm {
             VmStatus::Running => v_flex()
                 .size_full()
