@@ -1,9 +1,6 @@
-// The Windows adapter adds its transports to this module and drops the `cfg`.
-#[cfg(unix)]
 pub mod docker;
 pub mod mapping;
 pub mod paths;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod terminal;
 
 // One adapter per OS, each with its own `platform()`.
@@ -15,6 +12,10 @@ pub use linux::platform;
 pub mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::platform;
+#[cfg(any(windows, test))]
+pub mod windows;
+#[cfg(windows)]
+pub use windows::platform;
 
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ pub struct Platform {
     pub terminal: Arc<dyn TerminalLauncher>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod testing {
     use std::fs;
     use std::path::PathBuf;
@@ -45,7 +46,6 @@ mod testing {
         dir
     }
 
-    #[cfg(unix)]
     pub fn write_file(path: &std::path::Path, body: &str, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, body).unwrap();

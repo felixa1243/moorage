@@ -1,12 +1,11 @@
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use domain::{DomainError, Endpoint, Result, Terminal, TerminalLauncher};
 
 use crate::paths;
-use crate::terminal::{SHELL, check_container_id, save, saved, utf8};
+use crate::terminal::{SHELL, check_container_id, save, saved, settle, utf8};
 
 /// Each with its program and the option that ends its own options.
 const TERMINALS: [(Terminal, &str, Option<&str>); 7] = [
@@ -77,7 +76,7 @@ impl TerminalLauncher for LinuxTerminal {
         let (program, args) = launch(terminal, &docker, socket, container_id)?;
         let program = paths::find_binary(program, &self.dirs)
             .ok_or_else(|| failed("no terminal was found."))?;
-        let mut child = Command::new(program)
+        let child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -85,17 +84,7 @@ impl TerminalLauncher for LinuxTerminal {
             .process_group(0)
             .spawn()
             .map_err(|e| failed(&e.to_string()))?;
-        // Some terminals run until their window closes, so only wait for an early failure.
-        for _ in 0..10 {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => return Err(failed(&status.to_string())),
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(error) => return Err(failed(&error.to_string())),
-            }
-        }
-        std::thread::spawn(move || child.wait());
-        Ok(())
+        settle(child).map_err(|why| failed(&why))
     }
 }
 

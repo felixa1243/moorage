@@ -1,3 +1,6 @@
+// No console window. A test must keep its output.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod assets;
 mod format;
 mod theme;

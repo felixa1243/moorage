@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use domain::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
 
@@ -27,6 +29,8 @@ use crate::mapping::{
     LineBuffer, map_error, map_ports, parse_legacy_df, parse_log_lines, unpublished_port,
     volume_sizes,
 };
+#[cfg(windows)]
+use crate::windows::pipe::{self, PipeServer};
 
 /// Seconds to wait for response headers; prunes of large disks are slow.
 const TIMEOUT_SECS: u64 = 120;
@@ -42,23 +46,50 @@ pub struct BollardConnector {
 
 impl DockerConnector for BollardConnector {
     fn connect(&self, endpoint: &Endpoint) -> Result<Arc<dyn DockerRepository>> {
-        let Endpoint::Unix(path) = endpoint else {
-            return Err(DomainError::VmUnreachable(format!(
-                "{endpoint:?} is not supported here"
-            )));
-        };
-        let socket = path.to_str().ok_or_else(|| {
-            DomainError::VmUnreachable(format!("socket path is not UTF-8: {path:?}"))
-        })?;
-        let raw = Docker::connect_with_unix(socket, TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)
-            .map_err(map_error)?;
+        let (raw, socket, tunnel) = open(endpoint)?;
         Ok(Arc::new(DockerClient {
             raw,
             negotiated: Arc::default(),
-            socket: path.clone(),
+            socket,
             guard: self.guard.clone(),
+            tunnel,
         }))
     }
+}
+
+/// Something that must live as long as the connection.
+type Tunnel = Option<Arc<dyn Any + Send + Sync>>;
+
+fn unsupported(endpoint: &Endpoint) -> DomainError {
+    DomainError::VmUnreachable(format!("{endpoint:?} is not supported here"))
+}
+
+#[cfg(unix)]
+fn open(endpoint: &Endpoint) -> Result<(Docker, PathBuf, Tunnel)> {
+    let Endpoint::Unix(path) = endpoint else {
+        return Err(unsupported(endpoint));
+    };
+    let socket = path
+        .to_str()
+        .ok_or_else(|| DomainError::VmUnreachable(format!("socket path is not UTF-8: {path:?}")))?;
+    let raw = Docker::connect_with_unix(socket, TIMEOUT_SECS, bollard::API_DEFAULT_VERSION);
+    Ok((raw.map_err(map_error)?, path.clone(), None))
+}
+
+/// Needs a Tokio runtime for a WSL distro.
+#[cfg(windows)]
+fn open(endpoint: &Endpoint) -> Result<(Docker, PathBuf, Tunnel)> {
+    let (pipe, tunnel): (_, Tunnel) = match endpoint {
+        Endpoint::Pipe(name) => (name.clone(), None),
+        Endpoint::Wsl(distro) => {
+            let server = PipeServer::for_distro(distro)
+                .map_err(|e| DomainError::VmUnreachable(e.to_string()))?;
+            (server.name.clone(), Some(Arc::new(server)))
+        }
+        Endpoint::Unix(_) => return Err(unsupported(endpoint)),
+    };
+    let raw = Docker::connect_with_named_pipe(&pipe, TIMEOUT_SECS, bollard::API_DEFAULT_VERSION);
+    Ok((raw.map_err(map_error)?, pipe.into(), tunnel))
 }
 
 pub struct DockerClient {
@@ -66,6 +97,7 @@ pub struct DockerClient {
     negotiated: Arc<OnceCell<Docker>>,
     socket: PathBuf,
     guard: Option<Guard>,
+    tunnel: Tunnel,
 }
 
 /// The client at the daemon's API version, negotiated on first use.
@@ -114,7 +146,10 @@ impl DockerClient {
         let io = |error: std::io::Error| map_error(error.into());
         // HTTP/1.0: the daemon sends the body unchunked and then closes.
         let exchange = async {
+            #[cfg(unix)]
             let mut socket = UnixStream::connect(&self.socket).await.map_err(io)?;
+            #[cfg(windows)]
+            let mut socket = pipe::connect(&self.socket).await.map_err(io)?;
             let request = b"GET /v1.41/system/df HTTP/1.0\r\nHost: docker\r\n\r\n";
             socket.write_all(request).await.map_err(io)?;
             let mut response = Vec::new();
@@ -190,7 +225,9 @@ impl DockerRepository for DockerClient {
                 Err(error) => stream::iter([Err(error)]).right_stream(),
             }
         });
-        Box::pin(entries(chunks.flatten()))
+        // The log may outlive this client.
+        let tunnel = self.tunnel.clone();
+        Box::pin(entries(chunks.flatten()).inspect(move |_| _ = &tunnel))
     }
 
     async fn list_images(&self) -> Result<Vec<ImageSummary>> {
@@ -399,9 +436,11 @@ fn name(raw: Option<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::testing::temp_dir;
     use futures_util::FutureExt;
 
+    #[cfg(unix)]
     #[test]
     fn connect_missing_socket_is_unreachable() {
         let socket = temp_dir("connect_missing_socket").join("docker.sock");
@@ -412,6 +451,7 @@ mod tests {
         assert!(matches!(error, DomainError::VmUnreachable(_)), "{error:?}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn guard_keeps_the_socket_untouched() {
         let socket = temp_dir("guard").join("docker.sock");
@@ -425,6 +465,27 @@ mod tests {
         let docker = connector.connect(&Endpoint::Unix(socket)).unwrap();
         assert_eq!(docker.list_containers().await, Err(stopped));
         assert!(listener.accept().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_log_keeps_the_tunnel() {
+        let socket = temp_dir("open_log").join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (raw, socket, _) = open(&Endpoint::Unix(socket)).unwrap();
+        let tunnel = Arc::new(());
+        let client = DockerClient {
+            raw,
+            negotiated: Arc::default(),
+            socket,
+            guard: None,
+            tunnel: Some(tunnel.clone()),
+        };
+        let log = client.logs("0a1b", 1);
+        drop(client);
+        assert_eq!(Arc::strong_count(&tunnel), 2);
+        drop(log);
+        assert_eq!(Arc::strong_count(&tunnel), 1);
     }
 
     #[cfg(target_os = "linux")]
