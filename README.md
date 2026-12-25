@@ -59,8 +59,7 @@ sudo apt install ./moorage_<version>_amd64.deb
 Then open Moorage from the applications menu, or run `moorage`.
 
 On another distribution, unpack `moorage_<version>_amd64.tar.gz` and run `usr/bin/moorage` in it. It needs glibc 2.35 or
-newer, fontconfig, FreeType, libxcb, libxkbcommon (with its X11 part), the Wayland client libraries, and EGL or a Vulkan
-driver.
+newer, libxcb, libxkbcommon (with its X11 part), the Wayland client and EGL libraries, and an OpenGL or Vulkan driver.
 
 If Moorage says that your user is not allowed to use Docker, run this, then log out and in again. Members of the
 `docker` group effectively have root rights.
