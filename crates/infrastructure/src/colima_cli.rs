@@ -1,6 +1,10 @@
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{ColimaProfile, ColimaRepository, DomainError, Result, VmAction, VmStatus};
 use serde::Deserialize;
@@ -22,41 +26,74 @@ impl ColimaCli {
             var("XDG_CONFIG_HOME").as_deref(),
             &std::env::home_dir().unwrap_or_default(),
         );
-        Self::new(paths::find_binary("colima", &dirs), home, dirs)
+        Self::new(None, home, dirs)
     }
 
+    /// Without a `binary`, `colima` is looked up in `dirs` on every call.
     pub fn new(binary: Option<PathBuf>, home: PathBuf, dirs: Vec<PathBuf>) -> Self {
         Self { binary, home, dirs }
     }
 
-    fn exec(&self, args: &[&str]) -> Result<Output> {
-        let binary = self.binary.as_ref().ok_or(DomainError::ColimaNotFound)?;
+    fn command(&self, args: &[&str]) -> Result<Command> {
+        // Looked up per call, so colima installed after launch is found without a restart.
+        let binary = self
+            .binary
+            .clone()
+            .or_else(|| paths::find_binary("colima", &self.dirs))
+            .ok_or(DomainError::ColimaNotFound)?;
         // `colima start` shells out to limactl and docker, so the child needs the same dirs.
         let path =
             std::env::join_paths(&self.dirs).map_err(|e| DomainError::Command(e.to_string()))?;
-        let output = Command::new(binary)
-            .args(args)
-            .env("PATH", path)
-            .output()
-            .map_err(|e| match e.kind() {
-                ErrorKind::NotFound => DomainError::ColimaNotFound,
-                _ => DomainError::Command(e.to_string()),
-            })?;
-        if output.status.success() {
-            return Ok(output);
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = stderr.lines().rfind(|line| !line.trim().is_empty());
-        Err(DomainError::Command(match message {
-            Some(line) => line.to_string(),
-            None => format!("colima failed: {}", output.status),
-        }))
+        let mut command = Command::new(binary);
+        command.args(args).env("PATH", path);
+        Ok(command)
     }
+}
+
+fn spawn_error(error: io::Error) -> DomainError {
+    match error.kind() {
+        ErrorKind::NotFound => DomainError::ColimaNotFound,
+        _ => DomainError::Command(error.to_string()),
+    }
+}
+
+fn failure(status: ExitStatus, stderr: &[u8]) -> DomainError {
+    let stderr = String::from_utf8_lossy(stderr);
+    let message = stderr.lines().rfind(|line| !line.trim().is_empty());
+    DomainError::Command(match message {
+        Some(line) => line.to_string(),
+        None => format!("colima failed: {status}"),
+    })
+}
+
+/// A new, private, empty file in the temp dir.
+fn stderr_file() -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "colimabar-{}-{nanos}-{}.stderr",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    Ok((path, file))
 }
 
 impl ColimaRepository for ColimaCli {
     fn list_profiles(&self) -> Result<Vec<ColimaProfile>> {
-        let output = self.exec(&["list", "--json"])?;
+        let output = self
+            .command(&["list", "--json"])?
+            .output()
+            .map_err(spawn_error)?;
+        if !output.status.success() {
+            return Err(failure(output.status, &output.stderr));
+        }
         Ok(parse_profiles(
             &String::from_utf8_lossy(&output.stdout),
             &self.home,
@@ -80,7 +117,22 @@ impl ColimaRepository for ColimaCli {
             VmAction::Stop => "stop",
             VmAction::Restart => "restart",
         };
-        self.exec(&[verb, profile]).map(drop)
+        let mut command = self.command(&[verb, profile])?;
+        // Daemons spawned by colima inherit these handles; waiting for a pipe to close would hang.
+        let (log, file) = stderr_file().map_err(|e| DomainError::Command(e.to_string()))?;
+        let status = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(file)
+            .status();
+        let stderr = fs::read(&log).unwrap_or_default();
+        let _ = fs::remove_file(&log);
+        let status = status.map_err(spawn_error)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(failure(status, &stderr))
+        }
     }
 }
 
@@ -96,7 +148,8 @@ pub fn parse_profiles(json_lines: &str, home: &Path) -> Vec<ColimaProfile> {
     json_lines
         .lines()
         .filter_map(|line| serde_json::from_str::<ListLine>(line).ok())
-        .filter(|line| matches!(line.runtime.as_str(), "docker" | ""))
+        // "docker+k3s" is a docker profile with Kubernetes enabled.
+        .filter(|line| line.runtime.is_empty() || line.runtime.starts_with("docker"))
         .map(|line| ColimaProfile {
             status: match line.status.as_str() {
                 "Running" => VmStatus::Running,
@@ -140,6 +193,28 @@ mod tests {
     }
 
     #[test]
+    fn binary_installed_after_launch_is_found() {
+        let dir = temp_dir("binary_installed_after_launch_is_found");
+        let cli = ColimaCli::new(None, dir.clone(), vec![dir.clone()]);
+        assert_eq!(cli.list_profiles(), Err(DomainError::ColimaNotFound));
+        write_file(&dir.join("colima"), "#!/bin/sh\n", 0o755);
+        assert_eq!(cli.list_profiles(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn run_does_not_wait_for_daemons() {
+        let dir = temp_dir("run_does_not_wait_for_daemons");
+        // The backgrounded sleep inherits stdout and stderr, like a daemon from `colima start`.
+        let cli = fake(&dir, "sleep 5 &\necho 'boom' >&2\nexit 1");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            cli.run("default", VmAction::Start),
+            Err(DomainError::Command("boom".into()))
+        );
+        assert!(started.elapsed().as_secs() < 4, "{:?}", started.elapsed());
+    }
+
+    #[test]
     fn parses_profiles_and_skips_noise() {
         let input = format!("time=\"2026-12-25T10:00:00Z\" level=warn msg=\"noise\"\n{SAMPLE}\n");
         assert_eq!(
@@ -157,6 +232,7 @@ mod tests {
         let input = r#"{"name":"up","status":"Running","runtime":"docker"}
 {"name":"odd","status":"Broken","runtime":""}
 {"name":"bare","status":"Running"}
+{"name":"k3s","status":"Running","runtime":"docker+k3s"}
 {"name":"ctr","status":"Running","runtime":"containerd"}"#;
         let got: Vec<_> = parse_profiles(input, Path::new("/h"))
             .into_iter()
@@ -168,6 +244,7 @@ mod tests {
                 ("up".to_string(), VmStatus::Running),
                 ("odd".to_string(), VmStatus::Stopped),
                 ("bare".to_string(), VmStatus::Running),
+                ("k3s".to_string(), VmStatus::Running),
             ]
         );
     }
