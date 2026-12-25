@@ -10,13 +10,17 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches
 
 # Links the C runtime in, so the app does not need the Visual C++ redistributable. With --target
 # the flag does not reach build scripts and proc macros.
-$oldFlags = $env:RUSTFLAGS
-$env:RUSTFLAGS = "$oldFlags -C target-feature=+crt-static".Trim()
+# The remapping keeps the name of the user who builds out of the panic messages in the binary. That
+# name may hold a space, so the flags are passed separated by 0x1f, which replaces RUSTFLAGS.
+$oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$flags = if ($oldFlags) { $oldFlags -split [char]0x1f } else { -split $env:RUSTFLAGS }
+$flags = @($flags) + '-C' + 'target-feature=+crt-static' + "--remap-path-prefix=$env:USERPROFILE=~"
+$env:CARGO_ENCODED_RUSTFLAGS = @($flags | Where-Object { $_ }) -join [char]0x1f
 try {
     cargo build --release --locked -p moorage --target $target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
 } finally {
-    $env:RUSTFLAGS = $oldFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
 }
 
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
