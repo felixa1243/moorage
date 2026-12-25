@@ -283,7 +283,8 @@ pub fn shell_command(docker: &Path, socket: &Path, container_id: &str) -> Result
 
 - `bundle.sh`: `cargo build --release`, assemble `target/release/colimabar.app` (`Info.plist`: name "Tiny Colima Manager", id `dev.colimabar.app`, `NSHighResolutionCapable`, `LSMinimumSystemVersion` 12.0), ad-hoc `codesign -s -`. No downloads, nothing installed outside `target/`.
 - App icon: an original simple icon, generated locally (`sips` + `iconutil`), into `Contents/Resources/AppIcon.icns`.
-- `dmg.sh`: runs `bundle.sh`, stages the `.app` plus an `/Applications` symlink, `hdiutil create -format UDZO -volname "Tiny Colima Manager"` → `dist/TinyColimaManager-<version>-<arch>.dmg` (add `/dist` to `.gitignore`). Verify with `hdiutil verify`, mount read-only, check `codesign --verify --deep`, detach. Nothing installed into `/Applications`.
+- Universal build (user request; `aarch64-apple-darwin` target is installed): `bundle.sh` builds `--target x86_64-apple-darwin` and `--target aarch64-apple-darwin`, merges with `lipo`, and signs the result; `lipo -archs` must list `x86_64 arm64`. Report the universal size and the per-arch size against the 20 MB target.
+- `dmg.sh`: runs `bundle.sh`, stages the `.app` plus an `/Applications` symlink, `hdiutil create -format UDZO -volname "Tiny Colima Manager"` → `dist/TinyColimaManager-<version>-universal.dmg` (add `/dist` to `.gitignore`). Verify with `hdiutil verify`, mount read-only, check `codesign --verify --deep`, detach. Nothing installed into `/Applications`.
 - The bundled app must start from Finder-like minimal env: `env -i HOME="$HOME" <app binary>`.
 - README states: ad-hoc signed, not notarized, so another Mac needs right-click → Open (or `xattr -dr com.apple.quarantine`).
 - `live.rs`: `#[ignore]` read-only test (ping + list) against the default profile socket.
