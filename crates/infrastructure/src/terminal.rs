@@ -5,10 +5,54 @@ use std::{fs, path::Path};
 
 #[cfg(unix)]
 use domain::Terminal;
-use domain::{DomainError, Result};
+use domain::{DomainError, Result, TerminalJob};
 
 /// Prefers bash inside the container.
 pub const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
+
+#[cfg(any(test, not(target_os = "macos")))]
+/// Runs its arguments, then keeps the window open so the outcome can be read.
+pub const HOLD: &str = r#""$@"; printf '\nPress Enter to close. '; read -r _"#;
+
+/// What follows `docker -H <engine>` to do `job`.
+pub fn docker_args(job: &TerminalJob) -> Result<Vec<String>> {
+    let args = match job {
+        TerminalJob::Shell(id) => {
+            check_container_id(id)?;
+            ["exec", "-it", id, "/bin/sh", "-c", SHELL]
+                .map(String::from)
+                .into()
+        }
+        TerminalJob::Rebuild(compose) => {
+            // The names come from container labels; Compose names follow the same rule as ids.
+            check_container_id(&compose.project)?;
+            check_container_id(&compose.service)?;
+            let mut args: Vec<String> = [
+                "compose",
+                "--project-name",
+                &compose.project,
+                "--project-directory",
+                &compose.directory,
+            ]
+            .map(String::from)
+            .into();
+            for (option, files) in [
+                ("--env-file", &compose.env_files),
+                ("--file", &compose.files),
+            ] {
+                for file in files {
+                    args.extend([option.to_string(), file.clone()]);
+                }
+            }
+            // `--no-deps`: the services it depends on are left as they are.
+            let up = ["up", "--detach", "--build", "--force-recreate", "--no-deps"];
+            args.extend(up.map(String::from));
+            args.push(compose.service.clone());
+            args
+        }
+    };
+    Ok(args)
+}
 
 /// Rejects what docker or a shell could read as anything but an id.
 pub fn check_container_id(id: &str) -> Result<()> {
@@ -60,4 +104,32 @@ pub fn settle(mut child: std::process::Child) -> std::result::Result<(), String>
     }
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::ComposeService;
+
+    use super::*;
+
+    fn rebuild(service: &str) -> Result<Vec<String>> {
+        docker_args(&TerminalJob::Rebuild(ComposeService {
+            project: "shop".into(),
+            service: service.into(),
+            directory: "/srv/my shop".into(),
+            files: vec!["/srv/my shop/a.yml".into()],
+            env_files: vec!["/srv/my shop/prod.env".into()],
+        }))
+    }
+
+    #[test]
+    fn rebuild_builds_and_replaces_one_service() {
+        let expected = "compose|--project-name|shop|--project-directory|/srv/my shop\
+                        |--env-file|/srv/my shop/prod.env|--file|/srv/my shop/a.yml\
+                        |up|--detach|--build|--force-recreate|--no-deps|web";
+        assert_eq!(rebuild("web").unwrap().join("|"), expected);
+        for service in ["--volumes", "a b", "", "$(id)"] {
+            assert!(rebuild(service).is_err(), "{service:?}");
+        }
+    }
 }

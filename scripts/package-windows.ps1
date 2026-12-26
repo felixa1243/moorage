@@ -27,7 +27,7 @@ $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target
 $exe = (Resolve-Path (Join-Path $targetDir "$target\release\moorage.exe")).Path
 New-Item -ItemType Directory -Force dist | Out-Null
 $zip = "dist\Moorage-$version-windows.zip"
-Compress-Archive -Path $exe -DestinationPath $zip -Force
+Compress-Archive -Path $exe, LICENSE -DestinationPath $zip -Force
 Write-Output $zip
 
 $iscc = @(

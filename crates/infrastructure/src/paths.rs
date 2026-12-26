@@ -57,6 +57,35 @@ pub fn colima_home(
     }
 }
 
+/// The Colima home that a Docker context named `colima…` points into.
+pub fn colima_home_in_contexts(contexts: &Path) -> Option<PathBuf> {
+    let mut found = None;
+    for entry in std::fs::read_dir(contexts).ok()?.flatten() {
+        let meta = std::fs::read(entry.path().join("meta.json"));
+        let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&meta.unwrap_or_default())
+        else {
+            continue;
+        };
+        let name = meta["Name"].as_str().unwrap_or_default();
+        if name != "colima" && !name.starts_with("colima-") {
+            continue;
+        }
+        let host = meta["Endpoints"]["docker"]["Host"].as_str();
+        // `<home>/<profile>/docker.sock`
+        let home = host
+            .and_then(|host| host.strip_prefix("unix://"))
+            .and_then(|socket| Path::new(socket).parent()?.parent())
+            .filter(|home| home.is_dir());
+        if let Some(home) = home {
+            if name == "colima" {
+                return Some(home.into());
+            }
+            found = Some(home.into());
+        }
+    }
+    found
+}
+
 pub fn socket_path(colima_home: &Path, profile: &str) -> PathBuf {
     colima_home.join(profile).join("docker.sock")
 }
@@ -123,5 +152,31 @@ mod tests {
             colima_home(Some("/custom"), Some("/xdg"), &user),
             PathBuf::from("/custom")
         );
+    }
+
+    #[test]
+    fn colima_home_is_read_from_the_docker_context() {
+        let dir = temp_dir("colima_home_context");
+        let (custom, other, contexts) = (dir.join("custom"), dir.join("other"), dir.join("meta"));
+        for folder in [&custom, &other, &contexts.join("a"), &contexts.join("b")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        assert_eq!(colima_home_in_contexts(&contexts), None);
+        let context = |file: &str, name: &str, home: &Path| {
+            let socket = home.join("default/docker.sock");
+            let json = format!(
+                r#"{{"Name":"{name}","Endpoints":{{"docker":{{"Host":"unix://{}"}}}}}}"#,
+                socket.display()
+            );
+            write_file(&contexts.join(file).join("meta.json"), &json, 0o644);
+        };
+        context("a", "orbstack", &other);
+        assert_eq!(colima_home_in_contexts(&contexts), None);
+        context("a", "colima-work", &other);
+        assert_eq!(colima_home_in_contexts(&contexts), Some(other.clone()));
+        context("b", "colima", &custom);
+        assert_eq!(colima_home_in_contexts(&contexts), Some(custom.clone()));
+        context("b", "colima", &dir.join("deleted"));
+        assert_eq!(colima_home_in_contexts(&contexts), Some(other));
     }
 }

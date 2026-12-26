@@ -6,7 +6,7 @@ use futures_core::Stream;
 
 use crate::{
     ContainerAction, ContainerDetail, ContainerSummary, DiskUsage, Endpoint, Engine, ImageSummary,
-    LogEntry, PruneKind, Result, Terminal, VmAction, VolumeSummary,
+    LogEntry, PruneKind, Result, Terminal, TerminalJob, VmAction, VolumeSummary,
 };
 
 pub type LogStream = Pin<Box<dyn Stream<Item = Result<LogEntry>> + Send>>;
@@ -47,6 +47,5 @@ pub trait TerminalLauncher: Send + Sync {
     /// The saved choice, or a default without a usable one.
     fn chosen(&self) -> Terminal;
     fn choose(&self, terminal: Terminal) -> Result<()>;
-    fn open_shell(&self, terminal: Terminal, endpoint: &Endpoint, container_id: &str)
-    -> Result<()>;
+    fn open(&self, terminal: Terminal, endpoint: &Endpoint, job: &TerminalJob) -> Result<()>;
 }

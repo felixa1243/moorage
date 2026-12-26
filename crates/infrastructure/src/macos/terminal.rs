@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use domain::{DomainError, Endpoint, Result, Terminal, TerminalLauncher};
+use domain::{DomainError, Endpoint, Result, Terminal, TerminalJob, TerminalLauncher};
 
 use crate::paths;
-use crate::terminal::{SHELL, check_container_id, save, saved, utf8};
+use crate::terminal::{docker_args, save, saved, utf8};
 
 const TERMINAL_APP_SCRIPT: &str = r#"on run argv
     set shellCommand to item 1 of argv
@@ -63,12 +63,7 @@ impl TerminalLauncher for MacTerminal {
         save(&self.settings, terminal)
     }
 
-    fn open_shell(
-        &self,
-        terminal: Terminal,
-        endpoint: &Endpoint,
-        container_id: &str,
-    ) -> Result<()> {
+    fn open(&self, terminal: Terminal, endpoint: &Endpoint, job: &TerminalJob) -> Result<()> {
         let Endpoint::Unix(socket) = endpoint else {
             return Err(DomainError::Command(format!(
                 "No shell for {endpoint:?} on macOS."
@@ -76,7 +71,11 @@ impl TerminalLauncher for MacTerminal {
         };
         let docker = paths::find_binary("docker", &self.dirs)
             .ok_or_else(|| DomainError::Command("The docker command was not found.".into()))?;
-        let command = shell_command(&docker, socket, container_id)?;
+        let mut command = shell_command(&docker, socket, job)?;
+        // Ghostty closes the window when the command ends.
+        if terminal == Terminal::Ghostty && matches!(job, TerminalJob::Rebuild(_)) {
+            command.push_str("; printf '\\nPress Enter to close. '; read -r _");
+        }
         let (program, args) = launch(terminal, &command);
         let failed = |why: &str| {
             DomainError::Command(format!(
@@ -111,14 +110,18 @@ fn launch(terminal: Terminal, command: &str) -> (&'static str, Vec<&str>) {
     }
 }
 
-pub fn shell_command(docker: &Path, socket: &Path, container_id: &str) -> Result<String> {
-    check_container_id(container_id)?;
-    Ok(format!(
-        "{} -H {} exec -it {container_id} /bin/sh -c {}",
-        quote(utf8(docker)?),
-        quote(&format!("unix://{}", utf8(socket)?)),
-        quote(SHELL)
-    ))
+pub fn shell_command(docker: &Path, socket: &Path, job: &TerminalJob) -> Result<String> {
+    let engine = [
+        utf8(docker)?.to_string(),
+        "-H".into(),
+        format!("unix://{}", utf8(socket)?),
+    ];
+    let words: Vec<String> = engine
+        .iter()
+        .chain(&docker_args(job)?)
+        .map(|word| quote(word))
+        .collect();
+    Ok(words.join(" "))
 }
 
 /// As one word for a POSIX shell.
@@ -137,10 +140,11 @@ mod tests {
     fn shell_command_quotes_socket_path() {
         let docker = Path::new("/opt/local/bin/docker");
         let socket = Path::new("/Users/o'neil/my colima/docker.sock");
-        let command = shell_command(docker, socket, "3f2a_b.c-d").unwrap();
+        let job = TerminalJob::Shell("3f2a_b.c-d".into());
+        let command = shell_command(docker, socket, &job).unwrap();
         assert_eq!(
             command,
-            r"'/opt/local/bin/docker' -H 'unix:///Users/o'\''neil/my colima/docker.sock' exec -it 3f2a_b.c-d /bin/sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'"
+            r"'/opt/local/bin/docker' '-H' 'unix:///Users/o'\''neil/my colima/docker.sock' 'exec' '-it' '3f2a_b.c-d' '/bin/sh' '-c' 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'"
         );
     }
 
@@ -151,7 +155,8 @@ mod tests {
         let docker = dir.join("docker");
         write_file(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", 0o755);
         let socket = dir.join("docker.sock");
-        let command = shell_command(&docker, &socket, "abc").unwrap();
+        let job = TerminalJob::Shell("abc".into());
+        let command = shell_command(&docker, &socket, &job).unwrap();
         let output = Command::new("/bin/sh").arg("-c").arg(command).output();
         let output = String::from_utf8(output.unwrap().stdout).unwrap();
         let host = format!("unix://{}", socket.display());
@@ -162,7 +167,10 @@ mod tests {
 
     #[test]
     fn shell_command_rejects_injection() {
-        let command = |id| shell_command(Path::new("/docker"), Path::new("/sock"), id);
+        let command = |id: &str| {
+            let job = TerminalJob::Shell(id.into());
+            shell_command(Path::new("/docker"), Path::new("/sock"), &job)
+        };
         for id in ["abc; rm -rf /", "-x", "", "$(id)", "a\nb", "é"] {
             assert!(command(id).is_err(), "{id:?}");
         }
@@ -224,10 +232,10 @@ mod tests {
     #[test]
     fn missing_docker_is_an_error() {
         let mac = terminal("terminal_no_docker", &[]);
-        let result = mac.open_shell(
+        let result = mac.open(
             Terminal::TerminalApp,
             &Endpoint::Unix("/sock".into()),
-            "abc",
+            &TerminalJob::Shell("abc".into()),
         );
         assert!(matches!(result, Err(DomainError::Command(_))));
     }

@@ -18,6 +18,7 @@ cargo build --release --locked -p moorage
 
 install -Dm755 "${CARGO_TARGET_DIR:-target}/release/moorage" "$root/usr/bin/moorage"
 install -Dm644 assets/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/moorage.svg"
+install -Dm644 LICENSE "$root/usr/share/doc/moorage/copyright"
 install -d "$root/usr/share/applications"
 cat >"$root/usr/share/applications/moorage.desktop" <<'DESKTOP'
 [Desktop Entry]

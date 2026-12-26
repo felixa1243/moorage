@@ -60,6 +60,8 @@ mod tests {
             created: 0,
             compose_project: None,
             compose_oneoff: false,
+            compose_service: None,
+            compose_depends_on: Vec::new(),
         }
     }
 

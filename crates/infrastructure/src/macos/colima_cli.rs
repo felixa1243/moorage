@@ -15,23 +15,40 @@ pub struct ColimaCli {
     binary: Option<PathBuf>,
     home: PathBuf,
     dirs: Vec<PathBuf>,
+    /// `colima` itself must be told a home that this process did not inherit.
+    export_home: bool,
 }
 
 impl ColimaCli {
     pub fn from_env() -> Self {
         let var = |name| std::env::var(name).ok();
         let dirs = paths::search_dirs(var("PATH").as_deref());
-        let home = paths::colima_home(
-            var("COLIMA_HOME").as_deref(),
-            var("XDG_CONFIG_HOME").as_deref(),
-            &std::env::home_dir().unwrap_or_default(),
-        );
+        let (colima, xdg) = (var("COLIMA_HOME"), var("XDG_CONFIG_HOME"));
+        let user = std::env::home_dir().unwrap_or_default();
+        let home = paths::colima_home(colima.as_deref(), xdg.as_deref(), &user);
+        // A Finder launch has neither variable, but Colima records its socket in a Docker context.
+        if colima.is_none()
+            && xdg.is_none()
+            && let Some(recorded) =
+                paths::colima_home_in_contexts(&user.join(".docker/contexts/meta"))
+            && recorded != home
+        {
+            return Self {
+                export_home: true,
+                ..Self::new(None, recorded, dirs)
+            };
+        }
         Self::new(None, home, dirs)
     }
 
     /// Without a `binary`, `colima` is looked up in `dirs` on every call.
     pub fn new(binary: Option<PathBuf>, home: PathBuf, dirs: Vec<PathBuf>) -> Self {
-        Self { binary, home, dirs }
+        Self {
+            binary,
+            home,
+            dirs,
+            export_home: false,
+        }
     }
 
     /// The `default` profile before its first start.
@@ -56,6 +73,9 @@ impl ColimaCli {
             std::env::join_paths(&self.dirs).map_err(|e| DomainError::Command(e.to_string()))?;
         let mut command = Command::new(binary);
         command.args(args).env("PATH", path);
+        if self.export_home {
+            command.env("COLIMA_HOME", &self.home);
+        }
         Ok(command)
     }
 }

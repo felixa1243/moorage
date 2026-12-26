@@ -53,6 +53,8 @@ cat >"$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint -s "$app/Contents/Info.plist"
 
+cp LICENSE "$app/Contents/Resources/LICENSE"
+
 # Ad-hoc and without the hardened runtime, so Apple events need no entitlement.
 codesign --force -s - "$app"
 codesign --verify --deep --strict --all-architectures "$app"

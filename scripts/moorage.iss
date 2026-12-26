@@ -18,6 +18,7 @@ WizardStyle=modern
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Moorage"; Filename: "{app}\moorage.exe"

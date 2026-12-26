@@ -189,6 +189,7 @@ impl RootView {
                     .into_iter()
                     .map(|action| action_button(action, container, cx).disabled(busy)),
             )
+            .children(can_rebuild(container).then(|| rebuild_button(container, cx).disabled(busy)))
             .child(
                 panel_button(
                     "Shell",
@@ -258,7 +259,7 @@ fn columns(
         .child(div().flex_none().w(px(104.)).child(status))
         .child(div().flex_none().w(px(168.)).child(ports))
         .child(div().flex_none().w(px(64.)).child(created))
-        .child(div().flex_none().w(px(192.)).child(actions))
+        .child(div().flex_none().w(px(220.)).child(actions))
 }
 
 fn ports(ports: &[PortMapping], cx: &App) -> impl IntoElement {
@@ -336,6 +337,51 @@ fn actions(status: &ContainerStatus) -> Vec<ContainerAction> {
         ContainerStatus::Dead => vec![remove],
         ContainerStatus::Removing | ContainerStatus::Unknown => vec![],
     }
+}
+
+/// Compose knows how it built a service, but not a `docker compose run` or a plain container.
+fn can_rebuild(container: &ContainerSummary) -> bool {
+    container.compose_project.is_some()
+        && container.compose_service.is_some()
+        && !container.compose_oneoff
+}
+
+fn rebuild_button(container: &ContainerSummary, cx: &mut Context<RootView>) -> Button {
+    let id = container.id.clone();
+    let name = container.name.clone();
+    Button::new("Rebuild")
+        .icon(IconName::Hammer)
+        .tooltip("Rebuild")
+        .small()
+        .ghost()
+        .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
+            // As in `action_button`.
+            if event.click_count() > 1 {
+                return;
+            }
+            confirm_rebuild(id.clone(), name.clone(), window, cx);
+        }))
+}
+
+fn confirm_rebuild(id: String, name: String, window: &mut Window, cx: &mut Context<RootView>) {
+    let view = cx.entity();
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let view = view.clone();
+        let id = id.clone();
+        dialog
+            .title(format!("Rebuild “{name}”?"))
+            .description(
+                "Its image is built again and the container is replaced. Files written inside \
+                 it, outside volumes, are lost.",
+            )
+            .confirm()
+            .ok_text("Rebuild")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, cx| {
+                view.read(cx).backend.send(Command::Rebuild(id.clone()));
+                true
+            })
+    });
 }
 
 fn action_button(
@@ -420,6 +466,17 @@ fn confirm_remove(id: String, name: String, window: &mut Window, cx: &mut Contex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_compose_services_can_be_rebuilt() {
+        let mut container = services::testing::container("web");
+        assert!(!can_rebuild(&container));
+        container.compose_project = Some("shop".into());
+        container.compose_service = Some("web".into());
+        assert!(can_rebuild(&container));
+        container.compose_oneoff = true;
+        assert!(!can_rebuild(&container));
+    }
 
     #[test]
     fn only_live_containers_are_removed_with_force() {

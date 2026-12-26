@@ -18,6 +18,8 @@ pub fn container(id: &str) -> ContainerSummary {
         created: 0,
         compose_project: None,
         compose_oneoff: false,
+        compose_service: None,
+        compose_depends_on: Vec::new(),
     }
 }
 
@@ -37,6 +39,8 @@ pub struct MockDocker {
     pub list_delay: Mutex<Duration>,
     pub action_result: Mutex<Result<()>>,
     pub action_delay: Mutex<Duration>,
+    /// When set, a container started is then listed as running with this status text.
+    pub after_start: Mutex<Option<String>>,
     pub actions: Mutex<Vec<(String, ContainerAction)>>,
     /// By container id; opening a log takes it. Others stay open and silent.
     pub logs: Mutex<HashMap<String, LogStream>>,
@@ -61,6 +65,7 @@ impl MockDocker {
             list_delay: Mutex::default(),
             action_result: Mutex::new(Ok(())),
             action_delay: Mutex::default(),
+            after_start: Mutex::default(),
             actions: Mutex::default(),
             logs: Mutex::default(),
             images: Mutex::default(),
@@ -78,6 +83,10 @@ impl MockDocker {
             prune_delay: Mutex::default(),
             details: Mutex::default(),
         })
+    }
+
+    pub fn started_text(&self, text: &str) {
+        *self.after_start.lock().unwrap() = Some(text.into());
     }
 }
 
@@ -100,10 +109,25 @@ impl DockerRepository for MockDocker {
     }
 
     async fn container_action(&self, id: &str, action: ContainerAction) -> Result<()> {
-        self.actions.lock().unwrap().push((id.into(), action));
+        self.actions
+            .lock()
+            .unwrap()
+            .push((id.into(), action.clone()));
         let delay = *self.action_delay.lock().unwrap();
         tokio::time::sleep(delay).await;
-        self.action_result.lock().unwrap().clone()
+        let result = self.action_result.lock().unwrap().clone();
+        let text = self.after_start.lock().unwrap().clone();
+        if action == ContainerAction::Start
+            && matches!(result, Ok(()) | Err(DomainError::Warning(_)))
+            && let Some(text) = text
+            && let Ok(containers) = self.containers.lock().unwrap().as_mut()
+        {
+            for container in containers.iter_mut().filter(|c| c.id == id) {
+                container.status = ContainerStatus::Running;
+                container.status_text = text.clone();
+            }
+        }
+        result
     }
 
     fn logs(&self, id: &str, _tail: usize) -> LogStream {
@@ -203,7 +227,7 @@ impl EngineRepository for MockEngines {
 pub struct MockTerminal {
     pub chosen: Mutex<Terminal>,
     pub open_result: Mutex<Result<()>>,
-    pub opened: Mutex<Vec<(Terminal, Endpoint, String)>>,
+    pub opened: Mutex<Vec<(Terminal, Endpoint, TerminalJob)>>,
 }
 
 impl Default for MockTerminal {
@@ -230,13 +254,8 @@ impl TerminalLauncher for MockTerminal {
         Ok(())
     }
 
-    fn open_shell(
-        &self,
-        terminal: Terminal,
-        endpoint: &Endpoint,
-        container_id: &str,
-    ) -> Result<()> {
-        let call = (terminal, endpoint.clone(), container_id.into());
+    fn open(&self, terminal: Terminal, endpoint: &Endpoint, job: &TerminalJob) -> Result<()> {
+        let call = (terminal, endpoint.clone(), job.clone());
         self.opened.lock().unwrap().push(call);
         self.open_result.lock().unwrap().clone()
     }

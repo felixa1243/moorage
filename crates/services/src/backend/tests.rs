@@ -1,6 +1,7 @@
 use domain::{
-    ContainerStatus, DiskUsage, DomainError, Endpoint, Engine, LogEntry, PruneKind, Result,
-    Terminal, VmStatus, VolumeSummary,
+    ComposeService, ContainerDetail, ContainerStatus, ContainerSummary, Dependency,
+    DependencyCondition, DiskUsage, DomainError, Endpoint, Engine, LogEntry, PruneKind, Result,
+    Terminal, TerminalJob, VmStatus, VolumeSummary,
 };
 
 use super::*;
@@ -14,6 +15,7 @@ fn fast() -> Timing {
         vm_check: Duration::from_millis(20),
         ready_timeout: SLOW,
         docker_timeout: SLOW * 10,
+        dependency_timeout: SLOW * 10,
     }
 }
 
@@ -1040,6 +1042,51 @@ async fn failed_prune_becomes_toast() {
 }
 
 #[tokio::test]
+async fn rebuild_opens_a_terminal_with_what_compose_recorded() {
+    let (mut h, docker) = Harness::running();
+    h.until_containers(&["a", "b"]).await;
+    let labels = [
+        ("project", "shop"),
+        ("service", "web"),
+        ("project.working_dir", "/srv/shop"),
+    ];
+    let detail = |id: &str, labels: &[(&str, &str)]| ContainerDetail {
+        id: id.into(),
+        name: id.into(),
+        env: Vec::new(),
+        mounts: Vec::new(),
+        networks: Vec::new(),
+        command: Vec::new(),
+        labels: labels
+            .iter()
+            .map(|(k, v)| (format!("com.docker.compose.{k}"), v.to_string()))
+            .collect(),
+    };
+    docker.details.lock().unwrap().extend([
+        ("a".to_string(), detail("a", &labels)),
+        ("b".to_string(), detail("b", &[])),
+    ]);
+    h.send(Command::Rebuild("b".into())).await;
+    let state = h.until("refused", |s| !s.toasts.is_empty()).await;
+    assert_eq!(
+        state.toasts[0].message,
+        "Compose did not record how to rebuild this."
+    );
+    h.send(Command::Rebuild("a".into())).await;
+    while h.terminal.opened.lock().unwrap().is_empty() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let job = TerminalJob::Rebuild(ComposeService {
+        project: "shop".into(),
+        service: "web".into(),
+        directory: "/srv/shop".into(),
+        files: Vec::new(),
+        env_files: Vec::new(),
+    });
+    assert_eq!(h.terminal.opened.lock().unwrap()[0].2, job);
+}
+
+#[tokio::test]
 async fn shell_opens_in_the_chosen_terminal() {
     let (mut h, _) = Harness::running();
     h.until("terminals", |s| s.terminals.len() == 2).await;
@@ -1055,7 +1102,7 @@ async fn shell_opens_in_the_chosen_terminal() {
     let expected = (
         Terminal::Ghostty,
         Endpoint::Unix("default".into()),
-        "a".to_string(),
+        TerminalJob::Shell("a".into()),
     );
     assert_eq!(*h.terminal.opened.lock().unwrap(), [expected]);
     assert_eq!(*h.terminal.chosen.lock().unwrap(), Terminal::Ghostty);
@@ -1163,4 +1210,80 @@ async fn prune_of_previous_profile_leaves_the_selected_one_alone() {
     assert_eq!(*work.prunes.lock().unwrap(), [PruneKind::Volumes]);
     assert_eq!(*work.volume_lists.lock().unwrap(), 1);
     assert_eq!(*docker.volume_lists.lock().unwrap(), 0);
+}
+
+/// `web` needs `db` to meet `condition`; both have exited.
+async fn web_needs_db(condition: DependencyCondition) -> (Harness, Arc<MockDocker>) {
+    let member = |id: &str, needs: &[DependencyCondition]| ContainerSummary {
+        status: ContainerStatus::Exited,
+        status_text: "Exited (0) 1 second ago".into(),
+        compose_project: Some("shop".into()),
+        compose_service: Some(id.into()),
+        compose_depends_on: needs
+            .iter()
+            .map(|&condition| Dependency {
+                service: "db".into(),
+                condition,
+            })
+            .collect(),
+        ..container(id)
+    };
+    let (mut h, docker) = Harness::running();
+    let shop = vec![member("db", &[]), member("web", &[condition])];
+    *docker.containers.lock().unwrap() = Ok(shop);
+    h.until_containers(&["db", "web"]).await;
+    (h, docker)
+}
+
+async fn start_shop(h: &mut Harness) {
+    let (name, start) = ("shop".into(), true);
+    h.send(Command::Project { name, start }).await;
+}
+
+fn starts(docker: &MockDocker) -> Vec<String> {
+    let actions = docker.actions.lock().unwrap();
+    actions.iter().map(|(id, _)| id.clone()).collect()
+}
+
+#[tokio::test]
+async fn project_start_follows_depends_on() {
+    let (mut h, docker) = web_needs_db(DependencyCondition::Started).await;
+    *docker.action_delay.lock().unwrap() = SLOW;
+    // As Docker lists it once started.
+    docker.started_text("Up 1 second");
+    start_shop(&mut h).await;
+    h.until("busy", |s| s.busy.len() == 2).await;
+    h.until("idle", |s| s.busy.is_empty()).await;
+    assert_eq!(starts(&docker), ["db", "web"]);
+}
+
+#[tokio::test]
+async fn project_start_gives_up_on_an_unhealthy_dependency() {
+    let (mut h, docker) = web_needs_db(DependencyCondition::Healthy).await;
+    docker.started_text("Up 1 second (unhealthy)");
+    start_shop(&mut h).await;
+    h.until("said", |s| {
+        s.toasts.iter().any(|t| t.message.starts_with("web: "))
+    })
+    .await;
+    assert_eq!(starts(&docker), ["db"]);
+}
+
+#[tokio::test]
+async fn project_start_skips_what_depends_on_a_failed_start() {
+    let (mut h, docker) = web_needs_db(DependencyCondition::Started).await;
+    *docker.action_result.lock().unwrap() = Err(command_error("boom"));
+    start_shop(&mut h).await;
+    h.until("both said", |s| s.toasts.len() == 2).await;
+    assert_eq!(starts(&docker), ["db"]);
+}
+
+#[tokio::test]
+async fn project_start_goes_on_after_a_warning() {
+    let (mut h, docker) = web_needs_db(DependencyCondition::Started).await;
+    docker.started_text("Up 1 second");
+    *docker.action_result.lock().unwrap() = Err(DomainError::Warning("port".into()));
+    start_shop(&mut h).await;
+    h.until("both said", |s| s.toasts.len() == 2).await;
+    assert_eq!(starts(&docker), ["db", "web"]);
 }

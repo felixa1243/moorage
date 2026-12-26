@@ -1,6 +1,7 @@
 [package]
 name = "moorage"
 edition.workspace = true
+license.workspace = true
 version.workspace = true
 
 [dependencies]
@@ -14,3 +15,6 @@ services = { path = "../services" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+
+[dev-dependencies]
+services = { path = "../services", features = ["testing"] }

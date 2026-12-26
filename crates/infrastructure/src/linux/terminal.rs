@@ -2,10 +2,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use domain::{DomainError, Endpoint, Result, Terminal, TerminalLauncher};
+use domain::{DomainError, Endpoint, Result, Terminal, TerminalJob, TerminalLauncher};
 
 use crate::paths;
-use crate::terminal::{SHELL, check_container_id, save, saved, settle, utf8};
+use crate::terminal::{HOLD, docker_args, save, saved, settle, utf8};
 
 /// Each with its program and the option that ends its own options.
 const TERMINALS: [(Terminal, &str, Option<&str>); 7] = [
@@ -58,12 +58,7 @@ impl TerminalLauncher for LinuxTerminal {
         save(&self.settings, terminal)
     }
 
-    fn open_shell(
-        &self,
-        terminal: Terminal,
-        endpoint: &Endpoint,
-        container_id: &str,
-    ) -> Result<()> {
+    fn open(&self, terminal: Terminal, endpoint: &Endpoint, job: &TerminalJob) -> Result<()> {
         let Endpoint::Unix(socket) = endpoint else {
             return Err(DomainError::Command(format!(
                 "No shell for {endpoint:?} on Linux."
@@ -73,7 +68,7 @@ impl TerminalLauncher for LinuxTerminal {
             |why: &str| DomainError::Command(format!("Could not open {}: {why}", terminal.name()));
         let docker = paths::find_binary("docker", &self.dirs)
             .ok_or_else(|| DomainError::Command("The docker command was not found.".into()))?;
-        let (program, args) = launch(terminal, &docker, socket, container_id)?;
+        let (program, args) = launch(terminal, &docker, socket, job)?;
         let program = paths::find_binary(program, &self.dirs)
             .ok_or_else(|| failed("no terminal was found."))?;
         let child = Command::new(program)
@@ -88,32 +83,25 @@ impl TerminalLauncher for LinuxTerminal {
     }
 }
 
-/// The program and arguments that open a shell of the container in a new window.
+/// The program and arguments that do `job` in a new window.
 fn launch(
     terminal: Terminal,
     docker: &Path,
     socket: &Path,
-    container_id: &str,
+    job: &TerminalJob,
 ) -> Result<(&'static str, Vec<String>)> {
-    check_container_id(container_id)?;
+    let args = docker_args(job)?;
     let known = TERMINALS.iter().find(|(known, ..)| *known == terminal);
     let (_, program, option) = known.ok_or_else(|| {
         DomainError::Command(format!("{} does not run on Linux.", terminal.name()))
     })?;
-    let host = format!("unix://{}", utf8(socket)?);
-    let command = [
-        utf8(docker)?,
-        "-H",
-        &host,
-        "exec",
-        "-it",
-        container_id,
-        "/bin/sh",
-        "-c",
-        SHELL,
-    ];
-    let args = option.iter().copied().chain(command);
-    Ok((program, args.map(String::from).collect()))
+    let hold: &[&str] = match job {
+        TerminalJob::Shell(_) => &[],
+        TerminalJob::Rebuild(_) => &["/bin/sh", "-c", HOLD, "sh"],
+    };
+    let engine = [utf8(docker)?, "-H", &format!("unix://{}", utf8(socket)?)].map(String::from);
+    let before = option.iter().chain(hold).map(|s| s.to_string());
+    Ok((program, before.chain(engine).chain(args).collect()))
 }
 
 #[cfg(test)]
@@ -121,6 +109,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::terminal::SHELL;
     use crate::testing::{EXEC, temp_dir, write_file};
 
     fn terminal(test: &str, programs: &[&str]) -> LinuxTerminal {
@@ -158,12 +147,15 @@ mod tests {
             (Terminal::Ghostty, "ghostty", &["-e"]),
             (Terminal::XTerminal, "x-terminal-emulator", &["-e"]),
         ] {
-            let (got, args) = launch(terminal, docker, socket, "3f2a").unwrap();
+            let job = TerminalJob::Shell("3f2a".into());
+            let (got, args) = launch(terminal, docker, socket, &job).unwrap();
             assert_eq!(got, program);
             assert_eq!(args, [option, &command].concat(), "{program}");
         }
-        assert!(launch(Terminal::ITerm2, docker, socket, "3f2a").is_err());
-        assert!(launch(Terminal::Kitty, docker, socket, "--privileged").is_err());
+        let shell =
+            |terminal, id: &str| launch(terminal, docker, socket, &TerminalJob::Shell(id.into()));
+        assert!(shell(Terminal::ITerm2, "3f2a").is_err());
+        assert!(shell(Terminal::Kitty, "--privileged").is_err());
     }
 
     #[test]
@@ -188,7 +180,8 @@ mod tests {
         let linux = terminal("linux_open_shell", &["docker"]);
         let dir = linux.dirs[0].clone();
         let endpoint = Endpoint::Unix("/s".into());
-        let open = || linux.open_shell(Terminal::Kitty, &endpoint, "abc");
+        let job = TerminalJob::Shell("abc".into());
+        let open = || linux.open(Terminal::Kitty, &endpoint, &job);
         assert!(open().is_err(), "kitty is not installed");
 
         let out = dir.join("out");

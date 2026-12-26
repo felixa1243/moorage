@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,19 +22,22 @@ use domain::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
 
 use crate::mapping::{
-    LineBuffer, map_error, map_ports, parse_legacy_df, parse_log_lines, unpublished_port,
-    volume_sizes,
+    LineBuffer, map_error, map_ports, parse_depends_on, parse_legacy_df, parse_log_lines,
+    requested_ports, unpublished_port, volume_sizes,
 };
 #[cfg(windows)]
 use crate::windows::pipe::{self, PipeServer};
 
-/// Seconds to wait for response headers; prunes of large disks are slow.
+/// Seconds to wait for response headers.
 const TIMEOUT_SECS: u64 = 120;
+/// Docker answers a prune only when it is done, which takes long on a large disk.
+const PRUNE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Blocking. Fails for a socket that must not be connected to now.
 pub type Guard = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
@@ -180,6 +184,16 @@ impl DockerRepository for DockerClient {
     // Docker answers 304 for "already started/stopped", which bollard treats as success.
     async fn container_action(&self, id: &str, action: ContainerAction) -> Result<()> {
         let api = self.api().await?;
+        // Colima publishes a port without complaint while a program on the Mac holds it.
+        let taken = match action {
+            ContainerAction::Start if cfg!(target_os = "macos") => {
+                match api.inspect_container(id, None).await {
+                    Ok(inspect) => answering(&requested_ports(&inspect)).await,
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
         match action {
             ContainerAction::Start => api.start_container(id, None).await.map(drop),
             ContainerAction::Stop => api.stop_container(id, None).await.map(drop),
@@ -198,8 +212,14 @@ impl DockerRepository for DockerClient {
             && let Ok(inspect) = api.inspect_container(id, None).await
             && let Some(port) = unpublished_port(&inspect)
         {
-            return Err(DomainError::Docker(format!(
+            return Err(DomainError::Warning(format!(
                 "Started without its published port {port}. Recreate the container to get it back."
+            )));
+        }
+        if let Some(port) = taken {
+            return Err(DomainError::Warning(format!(
+                "Started, but another program already uses port {port}: \
+                 localhost:{port} may open that one."
             )));
         }
         Ok(())
@@ -269,7 +289,7 @@ impl DockerRepository for DockerClient {
     }
 
     async fn prune(&self, kind: PruneKind) -> Result<u64> {
-        let api = self.api().await?;
+        let api = self.api().await?.clone().with_timeout(PRUNE_TIMEOUT);
         let reclaimed = match kind {
             PruneKind::Containers => api.prune_containers(None).await.map(|r| r.space_reclaimed),
             PruneKind::Images => {
@@ -301,6 +321,18 @@ impl DockerRepository for DockerClient {
         };
         Ok(bytes(reclaimed.map_err(map_error)?))
     }
+}
+
+/// The first of `ports` that something on this computer already answers on.
+async fn answering(ports: &[u16]) -> Option<u16> {
+    for &port in ports {
+        let connect = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+        let answer = tokio::time::timeout(Duration::from_millis(200), connect).await;
+        if matches!(answer, Ok(Ok(_))) {
+            return Some(port);
+        }
+    }
+    None
 }
 
 /// Turns raw log chunks into entries. `Console` (TTY containers) cuts lines anywhere,
@@ -380,6 +412,10 @@ fn summary(container: bollard::models::ContainerSummary) -> ContainerSummary {
         ports: map_ports(container.ports.unwrap_or_default()),
         created: container.created.unwrap_or_default(),
         compose_project: labels.remove("com.docker.compose.project"),
+        compose_service: labels.remove("com.docker.compose.service"),
+        compose_depends_on: labels
+            .get("com.docker.compose.depends_on")
+            .map_or_else(Vec::new, |label| parse_depends_on(label)),
         compose_oneoff: labels
             .get("com.docker.compose.oneoff")
             .is_some_and(|value| value == "True"),
@@ -437,6 +473,18 @@ mod tests {
     #[cfg(unix)]
     use crate::testing::temp_dir;
     use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn finds_the_port_something_answers_on() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let taken = listener.local_addr().unwrap().port();
+        let free = {
+            let other = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            other.local_addr().unwrap().port()
+        };
+        assert_eq!(answering(&[free, taken]).await, Some(taken));
+        assert_eq!(answering(&[free]).await, None);
+    }
 
     #[cfg(unix)]
     #[test]

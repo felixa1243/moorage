@@ -3,13 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use domain::{
-    ContainerAction, ContainerDetail, ContainerSummary, DockerConnector, DomainError, Endpoint,
-    Engine, EngineRepository, LogStream, PruneKind, Result, Terminal, TerminalLauncher, VmAction,
-    VmStatus,
+    ContainerAction, ContainerDetail, ContainerSummary, Dependency, DockerConnector, DomainError,
+    Endpoint, Engine, EngineRepository, LogStream, PruneKind, Result, Terminal, TerminalJob,
+    TerminalLauncher, VmAction, VmStatus,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinSet, spawn_blocking};
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
+
+use crate::compose::{DependencyState, compose_service, dependency_state, start_order};
 
 use crate::logs::{LOG_CAP, LOG_TAIL, LogBatch, next_batch};
 use crate::vm::join_error;
@@ -52,6 +54,8 @@ pub enum Command {
     },
     /// By container id.
     OpenShell(String),
+    /// By container id. Replaces the container: send it only after the user confirmed.
+    Rebuild(String),
     SetTerminal(Terminal),
 }
 
@@ -70,6 +74,8 @@ pub struct Timing {
     pub ready_timeout: Duration,
     /// Limit for connecting and for listing containers; slower counts as unreachable.
     pub docker_timeout: Duration,
+    /// How long a project start waits for a service to be healthy or done.
+    pub dependency_timeout: Duration,
 }
 
 impl Default for Timing {
@@ -79,6 +85,7 @@ impl Default for Timing {
             vm_check: Duration::from_secs(10),
             ready_timeout: Duration::from_secs(60),
             docker_timeout: Duration::from_secs(10),
+            dependency_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -135,6 +142,7 @@ pub async fn run(
         terminal: deps.terminal,
         ready_timeout: timing.ready_timeout,
         docker_timeout: timing.docker_timeout,
+        dependency_timeout: timing.dependency_timeout,
         state: state_now,
         containers: None,
         system: None,
@@ -232,6 +240,7 @@ struct Backend {
     terminal: Arc<dyn TerminalLauncher>,
     ready_timeout: Duration,
     docker_timeout: Duration,
+    dependency_timeout: Duration,
     state: AppState,
     /// `Some` while connected to the selected profile.
     containers: Option<ContainerService>,
@@ -280,9 +289,8 @@ impl Backend {
             }
             Command::Vm(action) => self.vm_action(action),
             Command::Container { id, action } => self.container_action(id, None, action),
+            Command::Project { name, start: true } => self.start_project(&name),
             Command::Project { name, start } => {
-                // shortcut: starts all at once, ignoring `depends_on`; order them by the
-                // `com.docker.compose.depends_on` label if services fail because of it.
                 for container in self.state.containers.clone().iter() {
                     if container.compose_project.as_ref() == Some(&name)
                         && let Some(action) = project_action(container, start)
@@ -316,6 +324,7 @@ impl Backend {
             }
             Command::Prune { profile, kind } => self.prune(profile, kind),
             Command::OpenShell(id) => self.open_shell(id),
+            Command::Rebuild(id) => self.rebuild(id),
             Command::SetTerminal(choice) => {
                 self.state.terminal = choice;
                 let terminal = self.terminal.clone();
@@ -477,6 +486,55 @@ impl Backend {
         }
     }
 
+    /// Starts together what can be, and the rest once what it depends on is up.
+    fn start_project(&mut self, project: &str) {
+        let Some(containers) = self.containers.clone() else {
+            return;
+        };
+        let all = self.state.containers.clone();
+        // Turns true once that service's container has started; dropped if it never will.
+        let mut started: Vec<(&str, watch::Receiver<bool>)> = Vec::new();
+        for container in start_order(&all, project) {
+            let Some(action) = project_action(container, true) else {
+                continue;
+            };
+            let id = container.id.clone();
+            if !self.state.busy.insert(id.clone()) {
+                continue;
+            }
+            let needs = container.compose_depends_on.clone();
+            let needed = |service: &str| needs.iter().any(|n| n.service == service);
+            let before: Vec<_> = started
+                .iter()
+                .filter(|(service, _)| needed(service))
+                .map(|(service, up)| (service.to_string(), up.clone()))
+                .collect();
+            let (up, up_rx) = watch::channel(false);
+            if let Some(service) = &container.compose_service {
+                started.push((service, up_rx));
+            }
+            let (containers, project) = (containers.clone(), project.to_owned());
+            let name = Some(container.name.clone());
+            let limit = self.dependency_timeout;
+            self.tasks.spawn(async move {
+                let target = id.clone();
+                let act = async move {
+                    for (service, mut up) in before {
+                        up.wait_for(|up| *up).await.map_err(|_| blocked(&service))?;
+                    }
+                    wait_for_dependencies(&containers, &project, &needs, limit).await?;
+                    let result = containers.act(&target, action).await;
+                    if matches!(result, Ok(()) | Err(DomainError::Warning(_))) {
+                        up.send_replace(true);
+                    }
+                    result
+                };
+                let result = catch_panic(act).await;
+                Event::ContainerDone { id, name, result }
+            });
+        }
+    }
+
     fn prune(&mut self, profile: String, kind: PruneKind) {
         let system = self.system.clone();
         let Some(system) = system.filter(|_| profile == self.state.selected) else {
@@ -511,19 +569,43 @@ impl Backend {
         }
     }
 
-    fn open_shell(&mut self, id: String) {
+    /// The selected engine's endpoint, if it lists the container.
+    fn listed_on(&self, id: &str) -> Option<Endpoint> {
         let mut profiles = self.state.profiles.iter();
-        let profile = profiles.find(|p| p.name == self.state.selected);
-        let Some(endpoint) = profile.map(|p| p.endpoint.clone()) else {
+        let profile = profiles.find(|p| p.name == self.state.selected)?;
+        let listed = self.state.containers.iter().any(|c| c.id == id);
+        listed.then(|| profile.endpoint.clone())
+    }
+
+    fn open_shell(&mut self, id: String) {
+        let Some(endpoint) = self.listed_on(&id) else {
             return;
         };
-        if !self.state.containers.iter().any(|c| c.id == id) {
-            return;
-        }
         let (terminal, choice) = (self.terminal.clone(), self.state.terminal);
         self.tasks.spawn(async move {
-            let open = move || terminal.open_shell(choice, &endpoint, &id);
+            let job = TerminalJob::Shell(id);
+            let open = move || terminal.open(choice, &endpoint, &job);
             Event::TerminalDone(blocking(open).await)
+        });
+    }
+
+    /// In a terminal, where the build can be watched.
+    fn rebuild(&mut self, id: String) {
+        let (Some(endpoint), Some(containers)) = (self.listed_on(&id), self.containers.clone())
+        else {
+            return;
+        };
+        let (terminal, choice) = (self.terminal.clone(), self.state.terminal);
+        self.tasks.spawn(async move {
+            let rebuild = async move {
+                let labels = containers.inspect(&id).await?.labels;
+                let service = compose_service(&labels).ok_or_else(|| {
+                    DomainError::Command("Compose did not record how to rebuild this.".into())
+                })?;
+                let job = TerminalJob::Rebuild(service);
+                blocking(move || terminal.open(choice, &endpoint, &job)).await
+            };
+            Event::TerminalDone(rebuild.await)
         });
     }
 
@@ -753,6 +835,33 @@ impl Backend {
 fn endpoint<'a>(engines: &'a [Engine], name: &str) -> Option<&'a Endpoint> {
     let engine = engines.iter().find(|e| e.name == name);
     engine.map(|e| &e.endpoint)
+}
+
+fn blocked(service: &str) -> DomainError {
+    DomainError::Command(format!(
+        "Not started: {service}, which it needs, is not up."
+    ))
+}
+
+/// Returns once every dependency is met, and fails when one cannot be or takes too long.
+async fn wait_for_dependencies(
+    containers: &ContainerService,
+    project: &str,
+    needs: &[Dependency],
+    limit: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    for dependency in needs {
+        loop {
+            let list = containers.list().await?;
+            match dependency_state(&list, project, dependency) {
+                DependencyState::Met => break,
+                DependencyState::Waiting if Instant::now() < deadline => sleep(READY_RETRY).await,
+                _ => return Err(blocked(&dependency.service)),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A frozen socket accepts the request and never answers.

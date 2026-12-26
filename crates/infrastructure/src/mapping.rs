@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use bollard::errors::Error;
 use bollard::models::{ContainerInspectResponse, PortSummary};
-use domain::{DiskUsage, DomainError, LogEntry, LogSource, PortMapping, Result};
+use domain::{
+    Dependency, DependencyCondition, DiskUsage, DomainError, LogEntry, LogSource, PortMapping,
+    Result,
+};
 
 const MAX_LINE_CHARS: usize = 10_000;
 const MAX_CARRY_BYTES: usize = 64 * 1024;
@@ -205,6 +208,46 @@ pub fn parse_port_conflict(msg: &str) -> Option<u16> {
             .parse()
             .ok()
     })
+}
+
+/// Reads Compose's `service:condition:restart` list, separated by commas.
+pub fn parse_depends_on(label: &str) -> Vec<Dependency> {
+    let entries = label.split(',').filter_map(|entry| {
+        let mut parts = entry.split(':');
+        let service = parts.next().filter(|s| !s.is_empty())?;
+        let condition = match parts.next() {
+            Some("service_healthy") => DependencyCondition::Healthy,
+            Some("service_completed_successfully") => DependencyCondition::Completed,
+            _ => DependencyCondition::Started,
+        };
+        Some(Dependency {
+            service: service.into(),
+            condition,
+        })
+    });
+    entries.collect()
+}
+
+/// The local TCP ports a container that is not running is set to publish.
+pub fn requested_ports(inspect: &ContainerInspectResponse) -> Vec<u16> {
+    if inspect.state.as_ref().and_then(|s| s.running) == Some(true) {
+        return Vec::new();
+    }
+    let bindings = inspect
+        .host_config
+        .iter()
+        .filter_map(|host| host.port_bindings.as_ref())
+        .flatten()
+        .filter(|(container_port, _)| container_port.ends_with("/tcp"))
+        .filter_map(|(_, bindings)| bindings.as_ref())
+        .flatten();
+    bindings
+        .filter(|b| {
+            let ip = b.host_ip.as_deref().unwrap_or_default();
+            matches!(ip, "" | "0.0.0.0" | "127.0.0.1" | "::")
+        })
+        .filter_map(|b| b.host_port.as_ref()?.parse().ok())
+        .collect()
 }
 
 /// The first host port a running container was configured to publish, if it published nothing.
@@ -512,5 +555,40 @@ mod tests {
         assert_eq!(unpublished_port(&inspect("bridge", true, published)), None);
         assert_eq!(unpublished_port(&inspect("bridge", false, "{}")), None);
         assert_eq!(unpublished_port(&inspect("host", true, "{}")), None);
+    }
+
+    #[test]
+    fn reads_compose_dependencies() {
+        let label =
+            "db:service_healthy:false,job:service_completed_successfully:true,web:service_started";
+        let read: Vec<_> = parse_depends_on(label)
+            .into_iter()
+            .map(|d| (d.service, d.condition))
+            .collect();
+        let expected = [
+            ("db", DependencyCondition::Healthy),
+            ("job", DependencyCondition::Completed),
+            ("web", DependencyCondition::Started),
+        ];
+        assert_eq!(read, expected.map(|(s, c)| (s.to_string(), c)));
+        assert!(parse_depends_on("").is_empty());
+    }
+
+    #[test]
+    fn lists_the_local_tcp_ports_a_stopped_container_asks_for() {
+        let inspect = |running: bool| -> ContainerInspectResponse {
+            let bindings = r#"{
+                "80/tcp": [{"HostIp": "", "HostPort": "8080"}],
+                "81/tcp": [{"HostIp": "192.168.1.2", "HostPort": "8081"}],
+                "53/udp": [{"HostIp": "", "HostPort": "8053"}],
+                "82/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}]
+            }"#;
+            let json = format!(
+                r#"{{"State":{{"Running":{running}}},"HostConfig":{{"PortBindings":{bindings}}}}}"#
+            );
+            serde_json::from_str(&json).unwrap()
+        };
+        assert_eq!(requested_ports(&inspect(false)), [8080]);
+        assert!(requested_ports(&inspect(true)).is_empty());
     }
 }

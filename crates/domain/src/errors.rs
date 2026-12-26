@@ -4,10 +4,14 @@ use std::fmt;
 pub enum DomainError {
     EngineNotFound,
     VmUnreachable(String),
-    PortConflict { port: u16 },
+    PortConflict {
+        port: u16,
+    },
     NotFound(String),
     Docker(String),
     Command(String),
+    /// The action was done, but not quite as asked.
+    Warning(String),
 }
 
 impl fmt::Display for DomainError {
@@ -17,7 +21,9 @@ impl fmt::Display for DomainError {
             Self::VmUnreachable(why) => write!(f, "Docker is unreachable: {why}"),
             Self::PortConflict { port } => write!(f, "Host port {port} is already in use."),
             Self::NotFound(what) => write!(f, "Not found: {what}"),
-            Self::Docker(message) | Self::Command(message) => f.write_str(message),
+            Self::Docker(message) | Self::Command(message) | Self::Warning(message) => {
+                f.write_str(message)
+            }
         }
     }
 }

@@ -1,9 +1,9 @@
 //! What `wsl.exe` prints and the arguments it gets. Distro names are always arguments of their
 //! own; the scripts are constants.
 
-use domain::{DomainError, Endpoint, Result, VmAction};
+use domain::{DomainError, Endpoint, Result, TerminalJob, VmAction};
 
-use crate::terminal::{SHELL, check_container_id};
+use crate::terminal::{HOLD, docker_args};
 
 pub const LIST: [&str; 2] = ["-l", "-v"];
 
@@ -106,28 +106,35 @@ pub fn dial_args(distro: &str) -> [&str; 6] {
     ["-d", distro, "--exec", "sh", "-c", DIAL]
 }
 
-/// The arguments of `wsl.exe`, or of `docker.exe` for a pipe, that open a shell of the container.
-pub fn shell_args(endpoint: &Endpoint, container_id: &str) -> Result<Vec<String>> {
-    check_container_id(container_id)?;
+/// The arguments of `wsl.exe`, or of `docker.exe` for a pipe, that do `job`.
+pub fn job_args(endpoint: &Endpoint, job: &TerminalJob) -> Result<Vec<String>> {
     let host;
-    let engine: &[&str] = match endpoint {
-        Endpoint::Wsl(distro) => &["-d", distro, "--exec", "sh", "-c", EXEC, "sh"],
+    let engine: Vec<&str> = match endpoint {
+        Endpoint::Wsl(distro) => {
+            let mut words = vec!["-d", distro, "--exec"];
+            if matches!(job, TerminalJob::Rebuild(_)) {
+                words.extend(["sh", "-c", HOLD, "sh"]);
+            }
+            words.extend(["sh", "-c", EXEC, "sh"]);
+            words
+        }
         Endpoint::Pipe(name) => {
             host = format!("npipe://{}", name.replace('\\', "/"));
-            &["-H", &host]
+            vec!["-H", &host]
         }
         Endpoint::Unix(_) => {
-            let message = format!("No shell for {endpoint:?} on Windows.");
+            let message = format!("No terminal for {endpoint:?} on Windows.");
             return Err(DomainError::Command(message));
         }
     };
-    let exec = ["exec", "-it", container_id, "/bin/sh", "-c", SHELL];
-    Ok(engine.iter().chain(&exec).map(|s| s.to_string()).collect())
+    let engine = engine.into_iter().map(String::from);
+    Ok(engine.chain(docker_args(job)?).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::SHELL;
 
     const LISTING: &str = "  NAME                   STATE           VERSION\r\n\
         * Ubuntu                 Running         2\r\n\
@@ -172,7 +179,9 @@ mod tests {
 
     #[test]
     fn shell_argv() {
-        let args = |endpoint, id| shell_args(&endpoint, id).map(|args| args.join("|"));
+        let args = |endpoint, id: &str| {
+            job_args(&endpoint, &TerminalJob::Shell(id.into())).map(|args| args.join("|"))
+        };
         let exec = format!("exec|-it|0a1b|/bin/sh|-c|{SHELL}");
         assert_eq!(
             args(Endpoint::Wsl("My Distro".into()), "0a1b"),

@@ -34,6 +34,42 @@ pub struct ContainerSummary {
     pub compose_project: Option<String>,
     /// Made by `docker compose run`, not a service of the project.
     pub compose_oneoff: bool,
+    pub compose_service: Option<String>,
+    pub compose_depends_on: Vec<Dependency>,
+}
+
+/// What to run in a terminal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TerminalJob {
+    /// A shell in the container with this id.
+    Shell(String),
+    /// Builds the service's image again and replaces its container.
+    Rebuild(ComposeService),
+}
+
+/// Where Compose made a service from, as it recorded on the container.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComposeService {
+    pub project: String,
+    pub service: String,
+    pub directory: String,
+    pub files: Vec<String>,
+    pub env_files: Vec<String>,
+}
+
+/// A service of the same Compose project that must be up first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub service: String,
+    pub condition: DependencyCondition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DependencyCondition {
+    Started,
+    Healthy,
+    /// Ran to the end without an error.
+    Completed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
