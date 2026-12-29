@@ -3,7 +3,7 @@
 
 use domain::{DomainError, Endpoint, Result, TerminalJob, VmAction};
 
-use crate::terminal::{HOLD, docker_args};
+use crate::terminal::docker_args;
 
 pub const LIST: [&str; 2] = ["-l", "-v"];
 
@@ -111,12 +111,7 @@ pub fn job_args(endpoint: &Endpoint, job: &TerminalJob) -> Result<Vec<String>> {
     let host;
     let engine: Vec<&str> = match endpoint {
         Endpoint::Wsl(distro) => {
-            let mut words = vec!["-d", distro, "--exec"];
-            if matches!(job, TerminalJob::Rebuild(_)) {
-                words.extend(["sh", "-c", HOLD, "sh"]);
-            }
-            words.extend(["sh", "-c", EXEC, "sh"]);
-            words
+            vec!["-d", distro, "--exec", "sh", "-c", EXEC, "sh"]
         }
         Endpoint::Pipe(name) => {
             host = format!("npipe://{}", name.replace('\\', "/"));

@@ -1042,7 +1042,7 @@ async fn failed_prune_becomes_toast() {
 }
 
 #[tokio::test]
-async fn rebuild_opens_a_terminal_with_what_compose_recorded() {
+async fn rebuild_streams_the_build_into_the_app() {
     let (mut h, docker) = Harness::running();
     h.until_containers(&["a", "b"]).await;
     let labels = [
@@ -1072,10 +1072,18 @@ async fn rebuild_opens_a_terminal_with_what_compose_recorded() {
         state.toasts[0].message,
         "Compose did not record how to rebuild this."
     );
+    assert!(state.busy.is_empty());
+    assert!(state.build.as_ref().unwrap().ended);
+
+    let output = [Ok(log_line("built")), Err(command_error("exit status: 1"))];
+    let output: LogStream = Box::pin(futures_util::stream::iter(output));
+    *h.terminal.output.lock().unwrap() = Some(output);
     h.send(Command::Rebuild("a".into())).await;
-    while h.terminal.opened.lock().unwrap().is_empty() {
-        sleep(Duration::from_millis(5)).await;
-    }
+    let state = h.until("failed", |s| s.toasts.len() == 2).await;
+    let build = state.build.as_ref().unwrap();
+    let lines: Vec<_> = build.lines.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(lines, ["built", "exit status: 1"]);
+    assert!(build.ended && state.busy.is_empty() && state.logs.is_none());
     let job = TerminalJob::Rebuild(ComposeService {
         project: "shop".into(),
         service: "web".into(),
@@ -1083,7 +1091,38 @@ async fn rebuild_opens_a_terminal_with_what_compose_recorded() {
         files: Vec::new(),
         env_files: Vec::new(),
     });
-    assert_eq!(h.terminal.opened.lock().unwrap()[0].2, job);
+    assert_eq!(h.terminal.streamed.lock().unwrap()[0].1, job);
+    h.send(Command::CloseBuild).await;
+    h.until("closed", |s| s.build.is_none()).await;
+
+    // One that runs: it stays when closed or asked again, and Stop drops its output.
+    let held = Arc::new(());
+    let holder = held.clone();
+    let output: LogStream = Box::pin(futures_util::stream::poll_fn(move |_| {
+        let _held = &holder;
+        std::task::Poll::Pending
+    }));
+    *h.terminal.output.lock().unwrap() = Some(output);
+    h.send(Command::Rebuild("a".into())).await;
+    h.until("running", |s| s.busy.contains("a")).await;
+    while h.terminal.streamed.lock().unwrap().len() < 2 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    h.send(Command::CloseBuild).await;
+    h.send(Command::Rebuild("b".into())).await;
+    let state = h.until("refused", |s| s.toasts.len() == 3).await;
+    assert_eq!(state.toasts[2].message, "A rebuild is already running.");
+    assert!(!state.build.as_ref().unwrap().ended);
+    h.send(Command::StopBuild).await;
+    let state = h
+        .until("stopped", |s| s.build.as_ref().is_some_and(|b| b.ended))
+        .await;
+    let last = state.build.as_ref().unwrap().lines.last().unwrap();
+    assert_eq!(last.message, "Rebuild stopped.");
+    assert!(state.busy.is_empty());
+    while Arc::strong_count(&held) > 1 {
+        sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]

@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use domain::{DomainError, Endpoint, Result, Terminal, TerminalJob, TerminalLauncher};
+use domain::{DomainError, Endpoint, LogStream, Result, Terminal, TerminalJob, TerminalLauncher};
 
 use crate::paths;
-use crate::terminal::{docker_args, save, saved, utf8};
+use crate::terminal::{docker_args, docker_command, save, saved, stream, utf8};
 
 const TERMINAL_APP_SCRIPT: &str = r#"on run argv
     set shellCommand to item 1 of argv
@@ -71,11 +71,7 @@ impl TerminalLauncher for MacTerminal {
         };
         let docker = paths::find_binary("docker", &self.dirs)
             .ok_or_else(|| DomainError::Command("The docker command was not found.".into()))?;
-        let mut command = shell_command(&docker, socket, job)?;
-        // Ghostty closes the window when the command ends.
-        if terminal == Terminal::Ghostty && matches!(job, TerminalJob::Rebuild(_)) {
-            command.push_str("; printf '\\nPress Enter to close. '; read -r _");
-        }
+        let command = shell_command(&docker, socket, job)?;
         let (program, args) = launch(terminal, &command);
         let failed = |why: &str| {
             DomainError::Command(format!(
@@ -91,6 +87,10 @@ impl TerminalLauncher for MacTerminal {
         } else {
             Err(failed(&String::from_utf8_lossy(&output.stderr)))
         }
+    }
+
+    fn stream(&self, endpoint: &Endpoint, job: &TerminalJob) -> LogStream {
+        stream(docker_command(&self.dirs, endpoint, job))
     }
 }
 

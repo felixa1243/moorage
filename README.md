@@ -34,7 +34,8 @@ containers, their logs and their ports in one place, and lets you act on them wi
 - Group by Compose project, and start or stop a whole project. Services start after what they `depend_on`.
 - Click a published port to open it in the browser. Moorage tells you when a port is already taken.
 - Open a shell in your own terminal.
-- Rebuild a Compose service: a new image and a new container, with the build shown in your terminal.
+- Rebuild a Compose service: a new image and a new container, with the build shown in Moorage.
+- Right-click a container, or use its ⋯ button, for its actions.
 
 **Logs and details**
 - Follow logs live, filter by text or regex, show timestamps, copy.

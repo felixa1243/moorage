@@ -16,6 +16,7 @@ use gpui_component::{
     h_flex,
     input::{Input, InputState},
     scroll::{ScrollableElement as _, ScrollbarAxis, ScrollbarHandle},
+    spinner::Spinner,
     switch::Switch,
     v_flex,
 };
@@ -27,6 +28,13 @@ const ROW_HEIGHT: Pixels = px(18.);
 /// shortcut: a longer line is cut on screen, Copy All has it whole; draw only the visible columns
 /// if people need to read such lines here.
 const MAX_SHOWN_CHARS: usize = 2_000;
+
+/// The two outputs that can show below the containers.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Pane {
+    Logs,
+    Build,
+}
 
 pub(super) struct LogPanel {
     pub(super) input: Entity<InputState>,
@@ -138,24 +146,46 @@ fn shown(message: &str) -> String {
 }
 
 impl RootView {
-    pub(super) fn filter_logs(&mut self, cx: &App) {
-        self.logs.filter = LogFilter::new(&self.logs.input.read(cx).value());
-        self.apply_filter();
-        if self.logs.scroll.follow.get() {
-            self.logs.scroll.list.scroll_to_bottom();
-        } else {
-            self.logs.scroll.list.set_offset(Point::default());
+    fn pane(&self, pane: Pane) -> &LogPanel {
+        match pane {
+            Pane::Logs => &self.logs,
+            Pane::Build => &self.build,
         }
     }
 
-    pub(super) fn logs_changed(&mut self, old: Option<&LogView>) {
-        let id = |view: &LogView| view.container_id.clone();
-        let opened = self.state.logs.as_ref().map(id);
-        if opened.is_some() && opened != old.map(id) {
-            self.logs.scroll.follow.set(true);
+    fn pane_mut(&mut self, pane: Pane) -> &mut LogPanel {
+        match pane {
+            Pane::Logs => &mut self.logs,
+            Pane::Build => &mut self.build,
         }
-        let old = self.apply_filter();
-        let panel = &self.logs;
+    }
+
+    pub(super) fn filter_logs(&mut self, pane: Pane, cx: &App) {
+        let panel = self.pane_mut(pane);
+        panel.filter = LogFilter::new(&panel.input.read(cx).value());
+        self.apply_filter(pane);
+        let scroll = &self.pane(pane).scroll;
+        if scroll.follow.get() {
+            scroll.list.scroll_to_bottom();
+        } else {
+            scroll.list.set_offset(Point::default());
+        }
+    }
+
+    pub(super) fn logs_changed(&mut self, pane: Pane, old: Option<&LogView>) {
+        let id = |view: &LogView| view.container_id.clone();
+        let view = match pane {
+            Pane::Logs => &self.state.logs,
+            Pane::Build => &self.state.build,
+        };
+        // A rebuild of the same container after another is a new output too.
+        let opened = view.as_ref().map(id);
+        let reopened = old.is_some_and(|old| old.ended) && view.as_ref().is_some_and(|v| !v.ended);
+        if opened.is_some() && (opened != old.map(id) || reopened) {
+            self.pane(pane).scroll.follow.set(true);
+        }
+        let old = self.apply_filter(pane);
+        let panel = self.pane(pane);
         if panel.scroll.follow.get() {
             panel.scroll.list.scroll_to_bottom();
         } else if let Some(first) = panel.visible.first() {
@@ -169,9 +199,12 @@ impl RootView {
 
     /// Call when the lines or the filter change: too slow to run on every frame. Returns the lines
     /// visible before.
-    fn apply_filter(&mut self) -> Vec<Arc<LogEntry>> {
-        let panel = &mut self.logs;
-        let lines = self.state.logs.iter().flat_map(|view| view.lines.iter());
+    fn apply_filter(&mut self, pane: Pane) -> Vec<Arc<LogEntry>> {
+        let (panel, view) = match pane {
+            Pane::Logs => (&mut self.logs, &self.state.logs),
+            Pane::Build => (&mut self.build, &self.state.build),
+        };
+        let lines = view.iter().flat_map(|view| view.lines.iter());
         let visible: Vec<_> = lines
             .filter(|line| panel.filter.matches(&line.message))
             .cloned()
@@ -181,8 +214,19 @@ impl RootView {
         std::mem::replace(&mut panel.visible, visible)
     }
 
-    pub(super) fn log_panel(&self, view: &LogView, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = &self.logs;
+    pub(super) fn log_panel(
+        &self,
+        pane: Pane,
+        view: &LogView,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let panel = self.pane(pane);
+        let logs = pane == Pane::Logs;
+        let (id, title) = if logs {
+            ("logs-panel", "Logs")
+        } else {
+            ("build-panel", "Rebuild")
+        };
         let root = cx.entity();
         let toolbar = h_flex()
             .flex_none()
@@ -197,58 +241,78 @@ impl RootView {
                     .truncate()
                     .text_sm()
                     .font_medium()
-                    .child(format!("Logs: {}", view.container_name)),
+                    .child(format!("{title}: {}", view.container_name)),
             )
+            .when(!logs && !view.ended, |this| {
+                this.child(Spinner::new().xsmall())
+            })
             .child(
                 div()
                     .w(px(210.))
                     .child(Input::new(&panel.input).small().cleanable(true)),
             )
-            .child(
-                Switch::new("timestamps")
-                    .label("Timestamps")
-                    .small()
-                    .checked(panel.timestamps)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        this.logs.timestamps = *on;
-                        cx.notify();
-                    })),
-            )
+            // Build output carries no timestamps.
+            .when(logs, |this| {
+                this.child(
+                    Switch::new("timestamps")
+                        .label("Timestamps")
+                        .small()
+                        .checked(panel.timestamps)
+                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                            this.pane_mut(pane).timestamps = *on;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Switch::new("follow")
                     .label("Auto-Follow")
                     .small()
                     .checked(panel.scroll.follow.get())
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        this.logs.scroll.follow.set(*on);
+                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        let scroll = &this.pane(pane).scroll;
+                        scroll.follow.set(*on);
                         if *on {
-                            this.logs.scroll.list.scroll_to_bottom();
+                            scroll.list.scroll_to_bottom();
                         }
                         cx.notify();
                     })),
             )
-            .child(
-                Self::command_button("clear-logs", "Clear", || Command::ClearLogs, cx)
-                    .small()
-                    .ghost(),
-            )
+            .when(logs, |this| {
+                this.child(
+                    Self::command_button("clear-logs", "Clear", || Command::ClearLogs, cx)
+                        .small()
+                        .ghost(),
+                )
+            })
             .child(
                 Clipboard::new("copy-logs")
                     .label("Copy All")
                     .small()
-                    .value_fn(move |_, cx| root.read(cx).logs.text().into()),
+                    .value_fn(move |_, cx| root.read(cx).pane(pane).text().into()),
             )
-            .child(
+            .child(if logs {
                 Button::new("close-logs")
                     .icon(IconName::Close)
                     .tooltip("Close logs")
                     .small()
                     .ghost()
-                    .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::CloseLogs))),
-            );
+                    .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::CloseLogs)))
+            } else if view.ended {
+                Button::new("close-build")
+                    .icon(IconName::Close)
+                    .tooltip("Close output")
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::CloseBuild)))
+            } else {
+                Self::command_button("stop-build", "Stop", || Command::StopBuild, cx)
+                    .small()
+                    .danger()
+            });
 
         let lines = if view.lines.is_empty() {
-            let hint = if view.ended {
+            let hint = if view.ended && logs {
                 "The log has ended."
             } else {
                 "New lines appear here."
@@ -260,9 +324,10 @@ impl RootView {
             let rows = uniform_list(
                 "log-lines",
                 panel.visible.len(),
-                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                    let lines = this.logs.visible[range].iter();
-                    lines.map(|line| this.logs.row(line, cx)).collect()
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let panel = this.pane(pane);
+                    let lines = panel.visible[range].iter();
+                    lines.map(|line| panel.row(line, cx)).collect()
                 }),
             )
             .with_width_from_item(panel.widest)
@@ -276,18 +341,21 @@ impl RootView {
                 .text_xs()
                 .child(rows.track_scroll(&panel.scroll.list).size_full())
                 .scrollbar(&panel.scroll, ScrollbarAxis::Both)
-                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
                     let delta = event.delta.pixel_delta(window.line_height());
                     // The list ignores the smaller axis of a diagonal swipe.
                     let up = delta.y > px(0.) && delta.y >= delta.x.abs();
-                    if up && this.logs.scroll.list.is_scrollable() {
-                        this.logs.scroll.scrolled_up();
+                    let scroll = &this.pane(pane).scroll;
+                    if up && scroll.list.is_scrollable() {
+                        scroll.scrolled_up();
                         cx.notify();
                     }
                 }))
                 .into_any_element()
         };
         v_flex()
+            // Keeps the element ids of the two panes apart.
+            .id(id)
             .flex_1()
             .min_w_0()
             .h_full()
@@ -304,7 +372,7 @@ impl RootView {
                 )
             })
             .child(div().flex_1().min_h_0().child(lines))
-            .when(view.ended, |this| {
+            .when(view.ended && logs, |this| {
                 this.child(
                     div()
                         .flex_none()

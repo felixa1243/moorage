@@ -228,6 +228,9 @@ pub struct MockTerminal {
     pub chosen: Mutex<Terminal>,
     pub open_result: Mutex<Result<()>>,
     pub opened: Mutex<Vec<(Terminal, Endpoint, TerminalJob)>>,
+    /// The next stream takes it. Without one it stays open and silent.
+    pub output: Mutex<Option<LogStream>>,
+    pub streamed: Mutex<Vec<(Endpoint, TerminalJob)>>,
 }
 
 impl Default for MockTerminal {
@@ -236,6 +239,8 @@ impl Default for MockTerminal {
             chosen: Mutex::new(Terminal::TerminalApp),
             open_result: Mutex::new(Ok(())),
             opened: Mutex::default(),
+            output: Mutex::default(),
+            streamed: Mutex::default(),
         }
     }
 }
@@ -258,6 +263,13 @@ impl TerminalLauncher for MockTerminal {
         let call = (terminal, endpoint.clone(), job.clone());
         self.opened.lock().unwrap().push(call);
         self.open_result.lock().unwrap().clone()
+    }
+
+    fn stream(&self, endpoint: &Endpoint, job: &TerminalJob) -> LogStream {
+        let call = (endpoint.clone(), job.clone());
+        self.streamed.lock().unwrap().push(call);
+        let output = self.output.lock().unwrap().take();
+        output.unwrap_or_else(|| Box::pin(futures_util::stream::pending()))
     }
 }
 

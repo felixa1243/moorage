@@ -2,10 +2,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use domain::{DomainError, Endpoint, Result, Terminal, TerminalJob, TerminalLauncher};
+use domain::{DomainError, Endpoint, LogStream, Result, Terminal, TerminalJob, TerminalLauncher};
 
 use crate::paths;
-use crate::terminal::{HOLD, docker_args, save, saved, settle, utf8};
+use crate::terminal::{docker_args, docker_command, save, saved, settle, stream, utf8};
 
 /// Each with its program and the option that ends its own options.
 const TERMINALS: [(Terminal, &str, Option<&str>); 7] = [
@@ -81,6 +81,10 @@ impl TerminalLauncher for LinuxTerminal {
             .map_err(|e| failed(&e.to_string()))?;
         settle(child).map_err(|why| failed(&why))
     }
+
+    fn stream(&self, endpoint: &Endpoint, job: &TerminalJob) -> LogStream {
+        stream(docker_command(&self.dirs, endpoint, job))
+    }
 }
 
 /// The program and arguments that do `job` in a new window.
@@ -95,12 +99,8 @@ fn launch(
     let (_, program, option) = known.ok_or_else(|| {
         DomainError::Command(format!("{} does not run on Linux.", terminal.name()))
     })?;
-    let hold: &[&str] = match job {
-        TerminalJob::Shell(_) => &[],
-        TerminalJob::Rebuild(_) => &["/bin/sh", "-c", HOLD, "sh"],
-    };
     let engine = [utf8(docker)?, "-H", &format!("unix://{}", utf8(socket)?)].map(String::from);
-    let before = option.iter().chain(hold).map(|s| s.to_string());
+    let before = option.iter().map(|s| s.to_string());
     Ok((program, before.chain(engine).chain(args).collect()))
 }
 

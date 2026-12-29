@@ -48,4 +48,7 @@ pub trait TerminalLauncher: Send + Sync {
     fn chosen(&self) -> Terminal;
     fn choose(&self, terminal: Terminal) -> Result<()>;
     fn open(&self, terminal: Terminal, endpoint: &Endpoint, job: &TerminalJob) -> Result<()>;
+    /// Runs `job` without a terminal: the lines it prints, then an error if it failed. Dropping
+    /// the stream stops it.
+    fn stream(&self, endpoint: &Endpoint, job: &TerminalJob) -> LogStream;
 }

@@ -22,7 +22,10 @@ use gpui_component::{
 };
 use services::{AppState, BackendHandle, Command};
 
-use super::{inspector::InspectorTab, logs::LogPanel};
+use super::{
+    inspector::InspectorTab,
+    logs::{LogPanel, Pane},
+};
 use crate::theme::vm_color;
 
 #[cfg(target_os = "macos")]
@@ -53,6 +56,7 @@ pub struct RootView {
     /// Compose projects whose containers are hidden.
     pub(super) collapsed: BTreeSet<String>,
     pub(super) logs: LogPanel,
+    pub(super) build: LogPanel,
     pub(super) inspector_tab: InspectorTab,
     section: Section,
 }
@@ -67,14 +71,17 @@ impl RootView {
             }
         })
         .detach();
-        let logs = LogPanel::new(window, cx);
-        cx.subscribe(&logs.input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.filter_logs(cx);
-                cx.notify();
-            }
-        })
-        .detach();
+        let [logs, build] = [Pane::Logs, Pane::Build].map(|pane| {
+            let panel = LogPanel::new(window, cx);
+            cx.subscribe(&panel.input, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_logs(pane, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+            panel
+        });
 
         let mut updates = backend.state.clone();
         let state = updates.borrow_and_update().clone();
@@ -84,7 +91,10 @@ impl RootView {
                 let updated = this.update(cx, |this, cx| {
                     let old = std::mem::replace(&mut this.state, state);
                     if this.state.logs != old.logs {
-                        this.logs_changed(old.logs.as_ref());
+                        this.logs_changed(Pane::Logs, old.logs.as_ref());
+                    }
+                    if this.state.build != old.build {
+                        this.logs_changed(Pane::Build, old.build.as_ref());
                     }
                     let connected = this.state.containers_loaded
                         && (!old.containers_loaded || this.state.selected != old.selected);
@@ -118,6 +128,7 @@ impl RootView {
             volumes_scroll: UniformListScrollHandle::new(),
             collapsed: BTreeSet::new(),
             logs,
+            build,
             inspector_tab: InspectorTab::Env,
             section: Section::Containers,
         }
@@ -368,17 +379,25 @@ impl RootView {
         }
     }
 
-    /// The open log and inspector, side by side below the containers.
+    /// The open log, rebuild output and inspector, side by side below the containers.
     fn panels(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (logs, detail) = (&self.state.logs, &self.state.detail);
-        (logs.is_some() || detail.is_some()).then(|| {
+        let (logs, build, detail) = (&self.state.logs, &self.state.build, &self.state.detail);
+        (logs.is_some() || build.is_some() || detail.is_some()).then(|| {
             h_flex()
                 .flex_none()
                 .h(relative(0.5))
                 .items_start()
                 .border_t_1()
                 .border_color(cx.theme().border)
-                .children(logs.as_ref().map(|view| self.log_panel(view, cx)))
+                .children(
+                    logs.as_ref()
+                        .map(|view| self.log_panel(Pane::Logs, view, cx)),
+                )
+                .children(
+                    build
+                        .as_ref()
+                        .map(|view| self.log_panel(Pane::Build, view, cx)),
+                )
                 .children(detail.as_ref().map(|detail| self.inspector(detail, cx)))
         })
     }

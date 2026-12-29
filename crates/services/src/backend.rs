@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use domain::{
     ContainerAction, ContainerDetail, ContainerSummary, Dependency, DockerConnector, DomainError,
-    Endpoint, Engine, EngineRepository, LogStream, PruneKind, Result, Terminal, TerminalJob,
-    TerminalLauncher, VmAction, VmStatus,
+    Endpoint, Engine, EngineRepository, LogEntry, LogSource, LogStream, PruneKind, Result,
+    Terminal, TerminalJob, TerminalLauncher, VmAction, VmStatus,
 };
+use futures_util::TryStreamExt as _;
+use futures_util::stream::once;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
@@ -56,6 +58,10 @@ pub enum Command {
     OpenShell(String),
     /// By container id. Replaces the container: send it only after the user confirmed.
     Rebuild(String),
+    /// Stops the rebuild that runs.
+    StopBuild,
+    /// Removes the output of a rebuild that has ended.
+    CloseBuild,
     SetTerminal(Terminal),
 }
 
@@ -158,6 +164,8 @@ pub async fn run(
         log_task: JoinSet::new(),
         inspect_task: JoinSet::new(),
         system_task: JoinSet::new(),
+        build_buffer: LogBuffer::new(LOG_CAP),
+        build_task: JoinSet::new(),
     };
     let terminal = backend.terminal.clone();
     backend.tasks.spawn(async move {
@@ -177,6 +185,7 @@ pub async fn run(
             Some(Ok(event)) = backend.log_task.join_next() => backend.event(event),
             Some(Ok(event)) = backend.inspect_task.join_next() => backend.event(event),
             Some(Ok(event)) = backend.system_task.join_next() => backend.event(event),
+            Some(Ok(event)) = backend.build_task.join_next() => backend.event(event),
             _ = poll.tick(), if backend.containers.is_some() || backend.unreachable => {
                 if !backend.docker_task.is_empty() {
                     // Still busy with the previous one.
@@ -222,6 +231,7 @@ enum Event {
     },
     ToastExpired(u64),
     Logs(LogBatch),
+    Build(LogBatch),
     Inspected(Result<ContainerDetail>),
     System(Result<(SystemSnapshot, Option<DomainError>)>),
     Pruned {
@@ -268,6 +278,10 @@ struct Backend {
     inspect_task: JoinSet<Event>,
     /// The system load in flight. Replaced likewise.
     system_task: JoinSet<Event>,
+    build_buffer: LogBuffer,
+    /// Reads the rebuild that runs. Not tied to the connection or a panel: ending it half way can
+    /// leave the service without a container, so only `StopBuild` does.
+    build_task: JoinSet<Event>,
 }
 
 impl Backend {
@@ -325,6 +339,13 @@ impl Backend {
             Command::Prune { profile, kind } => self.prune(profile, kind),
             Command::OpenShell(id) => self.open_shell(id),
             Command::Rebuild(id) => self.rebuild(id),
+            Command::StopBuild => self.stop_build(),
+            Command::CloseBuild => {
+                if self.state.build.as_ref().is_some_and(|build| build.ended) {
+                    self.state.build = None;
+                    self.build_buffer.clear();
+                }
+            }
             Command::SetTerminal(choice) => {
                 self.state.terminal = choice;
                 let terminal = self.terminal.clone();
@@ -415,6 +436,22 @@ impl Backend {
                     Ok(None) | Err(DomainError::VmUnreachable(_)) => {}
                     Err(error) => self.error_toast(error),
                 }
+            }
+            Event::Build(LogBatch { mut entries, rest }) => {
+                match rest {
+                    Ok(Some(stream)) => self.read_build(stream),
+                    Ok(None) => {
+                        entries.push(note("Rebuild finished.".into()));
+                        self.end_build();
+                    }
+                    Err(error) => {
+                        entries.push(note(error.to_string()));
+                        self.end_build();
+                        self.error_toast(error);
+                    }
+                }
+                self.build_buffer.append(entries);
+                self.publish_build();
             }
             Event::Inspected(Ok(detail)) => self.state.detail = Some(Arc::new(detail)),
             Event::Inspected(Err(error)) => {
@@ -589,24 +626,66 @@ impl Backend {
         });
     }
 
-    /// In a terminal, where the build can be watched.
+    /// The output shows in the app.
     fn rebuild(&mut self, id: String) {
+        if self.state.build.as_ref().is_some_and(|build| !build.ended) {
+            return self.toast("A rebuild is already running.".into(), true);
+        }
         let (Some(endpoint), Some(containers)) = (self.listed_on(&id), self.containers.clone())
         else {
             return;
         };
-        let (terminal, choice) = (self.terminal.clone(), self.state.terminal);
-        self.tasks.spawn(async move {
-            let rebuild = async move {
-                let labels = containers.inspect(&id).await?.labels;
-                let service = compose_service(&labels).ok_or_else(|| {
-                    DomainError::Command("Compose did not record how to rebuild this.".into())
-                })?;
-                let job = TerminalJob::Rebuild(service);
-                blocking(move || terminal.open(choice, &endpoint, &job)).await
-            };
-            Event::TerminalDone(rebuild.await)
+        let mut listed = self.state.containers.iter();
+        let Some(name) = listed.find(|c| c.id == id).map(|c| c.name.clone()) else {
+            return;
+        };
+        if !self.state.busy.insert(id.clone()) {
+            return;
+        }
+        self.build_buffer.clear();
+        self.state.build = Some(LogView {
+            container_id: id.clone(),
+            container_name: name,
+            lines: Arc::default(),
+            ended: false,
         });
+        let terminal = self.terminal.clone();
+        let start = async move {
+            let labels = containers.inspect(&id).await?.labels;
+            let service = compose_service(&labels).ok_or_else(|| {
+                DomainError::Command("Compose did not record how to rebuild this.".into())
+            })?;
+            Ok(terminal.stream(&endpoint, &TerminalJob::Rebuild(service)))
+        };
+        self.read_build(Box::pin(once(start).try_flatten()));
+    }
+
+    fn read_build(&mut self, stream: LogStream) {
+        self.build_task
+            .spawn(async move { Event::Build(next_batch(stream).await) });
+    }
+
+    fn stop_build(&mut self) {
+        if self.state.build.as_ref().is_some_and(|build| !build.ended) {
+            self.build_task = JoinSet::new();
+            self.build_buffer.push(note("Rebuild stopped.".into()));
+            self.end_build();
+            self.publish_build();
+        }
+    }
+
+    fn end_build(&mut self) {
+        if let Some(build) = &mut self.state.build {
+            build.ended = true;
+            self.state.busy.remove(&build.container_id);
+        }
+        self.refresh_containers();
+    }
+
+    fn publish_build(&mut self) {
+        if let Some(build) = &mut self.state.build {
+            build.lines = Arc::new(self.build_buffer.snapshot());
+        }
     }
 
     fn open_logs(&mut self, id: String) {
@@ -829,6 +908,15 @@ impl Backend {
                 Event::ToastExpired(id)
             });
         }
+    }
+}
+
+/// A line of Moorage's own in the output of a rebuild.
+fn note(message: String) -> LogEntry {
+    LogEntry {
+        source: LogSource::Stdout,
+        timestamp: None,
+        message,
     }
 }
 

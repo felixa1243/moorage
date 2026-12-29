@@ -2,14 +2,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{ContainerAction, ContainerStatus, ContainerSummary, PortMapping};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     spinner::Spinner,
     tag::Tag,
@@ -102,7 +103,7 @@ impl RootView {
                 .ghost()
                 .disabled(idle)
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
-                    // As in `action_button`.
+                    // The list can shift after the first click, so the second would hit another row.
                     if event.click_count() > 1 {
                         return;
                     }
@@ -135,7 +136,7 @@ impl RootView {
                     .small()
                     .ghost()
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        // As in `action_button`.
+                        // As on the project buttons.
                         if event.click_count() > 1 {
                             return;
                         }
@@ -181,39 +182,22 @@ impl RootView {
                     .child(format!("{:?}", container.status)),
             )
             .when(busy, |this| this.child(Spinner::new().xsmall()));
-        let actions = h_flex()
-            .justify_end()
-            .gap_1()
-            .children(
-                actions(&container.status)
-                    .into_iter()
-                    .map(|action| action_button(action, container, cx).disabled(busy)),
-            )
-            .children(can_rebuild(container).then(|| rebuild_button(container, cx).disabled(busy)))
-            .child(
-                panel_button(
-                    "Shell",
-                    IconName::SquareTerminal,
-                    Command::OpenShell,
-                    container,
-                    cx,
-                )
-                .disabled(container.status != ContainerStatus::Running),
-            )
-            .child(panel_button(
-                "Logs",
-                IconName::Logs,
-                Command::OpenLogs,
-                container,
-                cx,
-            ))
-            .child(panel_button(
-                "Inspect",
-                IconName::Info,
-                |id| Command::Inspect(Some(id)),
-                container,
-                cx,
-            ));
+        let view = cx.entity();
+        let menu = {
+            let (view, container) = (view.clone(), container.clone());
+            move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+                container_menu(menu, &view, &container, window, cx)
+            }
+        };
+        // Right click does the same; the button is for who does not know, or has no mouse.
+        let actions = h_flex().justify_end().child(
+            Button::new("actions")
+                .icon(IconName::Ellipsis)
+                .tooltip("Actions")
+                .small()
+                .ghost()
+                .dropdown_menu_with_anchor(Anchor::TopRight, menu.clone()),
+        );
         columns(
             div()
                 .when(container.compose_project.is_some(), |this| this.pl_8())
@@ -237,6 +221,7 @@ impl RootView {
         .border_b_1()
         .border_color(cx.theme().border)
         .hover(|style| style.bg(cx.theme().list_hover))
+        .context_menu(menu)
         .into_any_element()
     }
 }
@@ -259,7 +244,7 @@ fn columns(
         .child(div().flex_none().w(px(104.)).child(status))
         .child(div().flex_none().w(px(168.)).child(ports))
         .child(div().flex_none().w(px(64.)).child(created))
-        .child(div().flex_none().w(px(220.)).child(actions))
+        .child(div().flex_none().w(px(32.)).child(actions))
 }
 
 fn ports(ports: &[PortMapping], cx: &App) -> impl IntoElement {
@@ -346,23 +331,6 @@ fn can_rebuild(container: &ContainerSummary) -> bool {
         && !container.compose_oneoff
 }
 
-fn rebuild_button(container: &ContainerSummary, cx: &mut Context<RootView>) -> Button {
-    let id = container.id.clone();
-    let name = container.name.clone();
-    Button::new("Rebuild")
-        .icon(IconName::Hammer)
-        .tooltip("Rebuild")
-        .small()
-        .ghost()
-        .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
-            // As in `action_button`.
-            if event.click_count() > 1 {
-                return;
-            }
-            confirm_rebuild(id.clone(), name.clone(), window, cx);
-        }))
-}
-
 fn confirm_rebuild(id: String, name: String, window: &mut Window, cx: &mut Context<RootView>) {
     let view = cx.entity();
     window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -384,62 +352,93 @@ fn confirm_rebuild(id: String, name: String, window: &mut Window, cx: &mut Conte
     });
 }
 
-fn action_button(
-    action: ContainerAction,
+fn container_menu(
+    mut menu: PopupMenu,
+    view: &Entity<RootView>,
     container: &ContainerSummary,
-    cx: &mut Context<RootView>,
-) -> Button {
-    let (label, icon) = match action {
-        ContainerAction::Start => ("Start", IconName::Play),
-        ContainerAction::Stop => ("Stop", IconName::Square),
-        ContainerAction::Restart => ("Restart", IconName::RotateCw),
-        ContainerAction::Pause => ("Pause", IconName::Pause),
-        ContainerAction::Unpause => ("Unpause", IconName::Play),
-        ContainerAction::Remove { .. } => ("Remove", IconName::Trash),
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let state = &view.read(cx).state;
+    let busy = state.busy.contains(&container.id);
+    let building = state.build.as_ref().is_some_and(|build| !build.ended);
+    let (remove, actions): (Vec<_>, Vec<_>) = actions(&container.status)
+        .into_iter()
+        .partition(|action| matches!(action, ContainerAction::Remove { .. }));
+    let action_item = |action: ContainerAction, window: &mut Window| {
+        let (label, icon) = match action {
+            ContainerAction::Start => ("Start", IconName::Play),
+            ContainerAction::Stop => ("Stop", IconName::Square),
+            ContainerAction::Restart => ("Restart", IconName::RotateCw),
+            ContainerAction::Pause => ("Pause", IconName::Pause),
+            ContainerAction::Unpause => ("Unpause", IconName::Play),
+            ContainerAction::Remove { .. } => ("Remove", IconName::Trash),
+        };
+        let (id, name) = (container.id.clone(), container.name.clone());
+        PopupMenuItem::new(label)
+            .icon(icon)
+            .disabled(busy)
+            .on_click(window.listener_for(view, move |this, _, window, cx| {
+                if action == (ContainerAction::Remove { force: true }) {
+                    confirm_remove(id.clone(), name.clone(), window, cx);
+                } else {
+                    this.backend.send(Command::Container {
+                        id: id.clone(),
+                        action: action.clone(),
+                    });
+                }
+            }))
     };
-    let id = container.id.clone();
-    let name = container.name.clone();
-    Button::new(label)
-        .icon(icon)
-        .tooltip(label)
-        .small()
-        .ghost()
-        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-            // The list can shift after the first click, so the second would hit another container.
-            if event.click_count() > 1 {
-                return;
-            }
-            if action == (ContainerAction::Remove { force: true }) {
-                confirm_remove(id.clone(), name.clone(), window, cx);
-            } else {
-                this.backend.send(Command::Container {
-                    id: id.clone(),
-                    action: action.clone(),
-                });
-            }
-        }))
-}
-
-fn panel_button(
-    label: &'static str,
-    icon: IconName,
-    command: fn(String) -> Command,
-    container: &ContainerSummary,
-    cx: &mut Context<RootView>,
-) -> Button {
-    let id = container.id.clone();
-    Button::new(label)
-        .icon(icon)
-        .tooltip(label)
-        .small()
-        .ghost()
-        .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
-            // As in `action_button`.
-            if event.click_count() > 1 {
-                return;
-            }
-            this.backend.send(command(id.clone()));
-        }))
+    let panel_item = |label: &'static str,
+                      icon: IconName,
+                      command: fn(String) -> Command,
+                      window: &mut Window| {
+        let id = container.id.clone();
+        PopupMenuItem::new(label)
+            .icon(icon)
+            .on_click(window.listener_for(view, move |this, _, _, _| {
+                this.backend.send(command(id.clone()));
+            }))
+    };
+    for action in actions {
+        menu = menu.item(action_item(action, window));
+    }
+    if can_rebuild(container) {
+        let (id, name) = (container.id.clone(), container.name.clone());
+        let item = PopupMenuItem::new("Rebuild")
+            .icon(IconName::Hammer)
+            .disabled(busy || building)
+            .on_click(window.listener_for(view, move |_, _, window, cx| {
+                confirm_rebuild(id.clone(), name.clone(), window, cx);
+            }));
+        menu = menu.item(item);
+    }
+    let running = container.status == ContainerStatus::Running;
+    let shell = panel_item(
+        "Shell",
+        IconName::SquareTerminal,
+        Command::OpenShell,
+        window,
+    );
+    menu = menu
+        .separator()
+        .item(shell.disabled(!running))
+        .item(panel_item(
+            "Logs",
+            IconName::Logs,
+            Command::OpenLogs,
+            window,
+        ))
+        .item(panel_item(
+            "Inspect",
+            IconName::Info,
+            |id| Command::Inspect(Some(id)),
+            window,
+        ));
+    for action in remove {
+        menu = menu.separator().item(action_item(action, window));
+    }
+    menu
 }
 
 fn confirm_remove(id: String, name: String, window: &mut Window, cx: &mut Context<RootView>) {

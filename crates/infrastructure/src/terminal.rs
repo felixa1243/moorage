@@ -1,18 +1,24 @@
 //! What the terminal launchers of all OSes share.
 
+use std::process::{Command, Stdio};
 #[cfg(unix)]
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
+use domain::{DomainError, LogEntry, LogSource, LogStream, Result, TerminalJob};
 #[cfg(unix)]
-use domain::Terminal;
-use domain::{DomainError, Result, TerminalJob};
+use domain::{Endpoint, Terminal};
+use futures_util::stream::{self, StreamExt as _};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
+
+use crate::mapping::parse_log_chunk;
+#[cfg(unix)]
+use crate::paths;
 
 /// Prefers bash inside the container.
 pub const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
-
-#[cfg(any(test, not(target_os = "macos")))]
-/// Runs its arguments, then keeps the window open so the outcome can be read.
-pub const HOLD: &str = r#""$@"; printf '\nPress Enter to close. '; read -r _"#;
 
 /// What follows `docker -H <engine>` to do `job`.
 pub fn docker_args(job: &TerminalJob) -> Result<Vec<String>> {
@@ -52,6 +58,99 @@ pub fn docker_args(job: &TerminalJob) -> Result<Vec<String>> {
         }
     };
     Ok(args)
+}
+
+/// `docker` against the engine at `endpoint`, with a `PATH` on which it finds its helpers.
+#[cfg(unix)]
+pub fn docker_command(dirs: &[PathBuf], endpoint: &Endpoint, job: &TerminalJob) -> Result<Command> {
+    let Endpoint::Unix(socket) = endpoint else {
+        return Err(DomainError::Command(format!(
+            "No Docker command for {endpoint:?} here."
+        )));
+    };
+    let docker = paths::find_binary("docker", dirs)
+        .ok_or_else(|| DomainError::Command("The docker command was not found.".into()))?;
+    let mut command = Command::new(docker);
+    command
+        .arg("-H")
+        .arg(format!("unix://{}", utf8(socket)?))
+        .args(docker_args(job)?);
+    // A Finder launch has a `PATH` without the credential helpers a build may need.
+    // shortcut: variables exported in a shell profile are not seen then, so Compose reads them as
+    // blank; run through the login shell if compose files need them.
+    if let Ok(path) = std::env::join_paths(dirs) {
+        command.env("PATH", path);
+    }
+    Ok(command)
+}
+
+/// Runs `command` without a terminal: the lines of both its outputs, then an error if it failed.
+/// Dropping the stream stops it.
+pub fn stream(command: Result<Command>) -> LogStream {
+    let start = async move {
+        let failed = |e: std::io::Error| DomainError::Command(format!("Could not run docker: {e}"));
+        let spawned = command.and_then(|command| {
+            let mut command = tokio::process::Command::from(command);
+            // Its own group, so that stopping also reaches the plugin `docker` starts.
+            #[cfg(unix)]
+            command.process_group(0);
+            command
+                // A question gets no answer, which Compose takes as no.
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(cfg!(not(unix)))
+                .spawn()
+                .map_err(failed)
+        });
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => return stream::iter([Err(error)]).boxed(),
+        };
+        let out = lines(child.stdout.take());
+        let err = lines(child.stderr.take());
+        let group = Group(child.id());
+        let end = stream::once(async move {
+            let mut group = group;
+            let status = child.wait().await;
+            // Ended: its id may be another's by now.
+            group.0 = None;
+            match status {
+                Ok(status) if status.success() => None,
+                Ok(status) => Some(Err(DomainError::Command(format!(
+                    "docker compose failed: {status}"
+                )))),
+                Err(error) => Some(Err(failed(error))),
+            }
+        });
+        let end = end.filter_map(std::future::ready);
+        stream::select(out, err).chain(end).boxed()
+    };
+    stream::once(start).flatten().boxed()
+}
+
+/// Ends the process group of a command that is still running.
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.0 {
+            let group = format!("-{id}");
+            let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+        }
+    }
+}
+
+fn lines(
+    pipe: Option<impl AsyncRead + Unpin + Send + 'static>,
+) -> impl futures_util::Stream<Item = Result<LogEntry>> + Send {
+    let lines = pipe.map(|pipe| BufReader::new(pipe).split(b'\n'));
+    stream::unfold(lines, |mut lines| async move {
+        let line = lines.as_mut()?.next_segment().await.ok()??;
+        // Compose reports its progress on standard error, so neither output means trouble.
+        Some((Ok(parse_log_chunk(LogSource::Stdout, &line)), lines))
+    })
 }
 
 /// Rejects what docker or a shell could read as anything but an id.
@@ -120,6 +219,50 @@ mod tests {
             files: vec!["/srv/my shop/a.yml".into()],
             env_files: vec!["/srv/my shop/prod.env".into()],
         }))
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> LogStream {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", script]);
+        stream(Ok(command))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_gives_both_outputs_and_then_the_failure() {
+        let items: Vec<_> = sh("echo out; echo err >&2; exit 3").collect().await;
+        let mut lines: Vec<_> = items[..2]
+            .iter()
+            .map(|item| item.as_ref().unwrap().message.clone())
+            .collect();
+        lines.sort();
+        assert_eq!(lines, ["err", "out"]);
+        let failed = DomainError::Command("docker compose failed: exit status: 3".into());
+        assert_eq!(items[2..], [Err(failed)]);
+        assert_eq!(sh("true").collect::<Vec<_>>().await, []);
+    }
+
+    /// `docker` runs Compose as a child, which must end too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_stream_stops_the_whole_process_group() {
+        let mut output = sh("sleep 30 & echo $!; wait");
+        let child = output.next().await.unwrap().unwrap().message;
+        let alive = || {
+            let mut kill = std::process::Command::new("kill");
+            let status = kill.args(["-0", &child]).stderr(Stdio::null()).status();
+            status.unwrap().success()
+        };
+        assert!(alive());
+        drop(output);
+        for _ in 0..100 {
+            if !alive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("still running");
     }
 
     #[test]

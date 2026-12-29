@@ -41,6 +41,8 @@ pub struct AppState {
     pub detail: Option<Arc<ContainerDetail>>,
     /// The open log. Its lines stay after the container stops.
     pub logs: Option<LogView>,
+    /// The output of the rebuild that runs, or of the last one until it is closed.
+    pub build: Option<LogView>,
     pub toasts: Vec<Toast>,
     /// Loaded on demand; stays while it is loaded again.
     pub system: Option<Arc<SystemSnapshot>>,
@@ -75,6 +77,7 @@ impl Default for AppState {
             busy: BTreeSet::new(),
             detail: None,
             logs: None,
+            build: None,
             toasts: Vec::new(),
             system: None,
             system_loading: false,
